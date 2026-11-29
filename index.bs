@@ -229,6 +229,8 @@ Options dictionaries {#idl-options}
 -----------------------------------
 
 <pre class="idl">
+typedef ([AllowShared, AllowResizable] ArrayBufferView or [AllowResizable] ArrayBuffer or [AllowResizable] SharedArrayBuffer or USVString) WriterChunk;
+
 dictionary WriteOptions {
   AbortSignal signal;
 };
@@ -356,10 +358,10 @@ typedef object Writer;
 Writer {
   readonly attribute boolean? canWrite;
 
-  Promise&lt;undefined> write((Uint8Array or USVString) chunk, optional WriteOptions options = {});
-  Promise&lt;undefined> writev(sequence&lt;(Uint8Array or USVString)> chunks, optional WriteOptions options = {});
-  boolean writeSync((Uint8Array or USVString) chunk);
-  boolean writevSync(sequence&lt;(Uint8Array or USVString)> chunks);
+  Promise&lt;undefined> write(WriterChunk chunk, optional WriteOptions options = {});
+  Promise&lt;undefined> writev(sequence&lt;WriterChunk> chunks, optional WriteOptions options = {});
+  boolean writeSync(WriterChunk chunk);
+  boolean writevSync(sequence&lt;WriterChunk> chunks);
 
   Promise&lt;unsigned long long> end(optional WriteOptions options = {});
   long long endSync();
@@ -367,6 +369,8 @@ Writer {
   undefined fail(optional any reason);
 };
 </pre>
+
+A {{WriterChunk}} is a chunk passed to a {{Writer}} or {{SyncWriter}}: a string, which is UTF-8 encoded, or any {{BufferSource}}, including views and buffers backed by a {{SharedArrayBuffer}} or a resizable {{ArrayBuffer}}, which is normalized to a {{Uint8Array}} by [=receiving bytes=]. Any other value is converted to a string, as Web IDL union conversion does, and then UTF-8 encoded.
 
 The {{Writer}} interface is the API for producing data. See [[#writer-section]] for full semantics.
 
@@ -383,8 +387,8 @@ typedef object SyncWriter;
 SyncWriter {
   readonly attribute boolean? canWrite;
 
-  boolean writeSync((Uint8Array or USVString) chunk);
-  boolean writevSync(sequence&lt;(Uint8Array or USVString)> chunks);
+  boolean writeSync(WriterChunk chunk);
+  boolean writevSync(sequence&lt;WriterChunk> chunks);
   long long endSync();
   undefined fail(optional any reason);
 };
@@ -682,7 +686,7 @@ Note: Producers should use {{Stream/ondrain()}} to wait for the budget to clear 
 The <dfn method for="Writer">write(chunk, options)</dfn> method writes a single chunk. It performs the following steps:
 
 <ol>
-<li>If |chunk| is a {{USVString}}, set |chunk| to the result of [=UTF-8 encode|UTF-8 encoding=] |chunk|.
+<li>If |chunk| is a {{USVString}}, set |chunk| to the result of [=UTF-8 encode|UTF-8 encoding=] |chunk|. Otherwise, set |chunk| to the result of [=receiving bytes=] from |chunk|; if this throws, return [=a promise rejected with=] the exception.
 <li>If the writer is [=closing=] or closed, return [=a promise rejected with=] a {{TypeError}}.
 <li>If the writer is errored, return [=a promise rejected with=] the [=push writer/stored error=].
 <li>If |options|["{{WriteOptions/signal}}"] is present and [=AbortSignal/aborted=], return [=a promise rejected with=] its abort reason.
@@ -714,7 +718,7 @@ Enqueuing a batch into the [=push writer/slots buffer=] resumes a [=push writer/
 ### `Writer.writev()` ### {#writer-writev}
 
 <div algorithm>
-The <dfn method for="Writer">writev(chunks, options)</dfn> method writes multiple chunks as a single atomic batch. The operation is all-or-nothing: either all chunks are accepted or the entire write is rejected. It performs the same steps as {{Writer/write()}} except that |batch| is the result of converting each element of |chunks| to {{Uint8Array}} (encoding strings as UTF-8), and |byteSize| is the sum of all chunks' byte lengths. The entire batch occupies a single slot and its total byte size counts against the [=byte budget=].
+The <dfn method for="Writer">writev(chunks, options)</dfn> method writes multiple chunks as a single atomic batch. The operation is all-or-nothing: either all chunks are accepted or the entire write is rejected. It performs the same steps as {{Writer/write()}} except that |batch| is the result of converting each element of |chunks| to {{Uint8Array}} (encoding strings as UTF-8, and [=receiving bytes=] from the others), and |byteSize| is the sum of all chunks' byte lengths. The entire batch occupies a single slot and its total byte size counts against the [=byte budget=].
 </div>
 
 ### `Writer.writeSync()` / `Writer.writevSync()` ### {#writer-writesync}
@@ -723,7 +727,7 @@ The <dfn method for="Writer">writev(chunks, options)</dfn> method writes multipl
 The <dfn method for="Writer">writeSync(chunk)</dfn> method attempts a synchronous write. It performs the following steps:
 
 <ol>
-<li>If |chunk| is a {{USVString}}, set |chunk| to the result of [=UTF-8 encode|UTF-8 encoding=] |chunk|.
+<li>If |chunk| is a {{USVString}}, set |chunk| to the result of [=UTF-8 encode|UTF-8 encoding=] |chunk|. Otherwise, set |chunk| to the result of [=receiving bytes=] from |chunk|.
 <li>If the writer is [=closing=], closed, or errored, return `false`.
 <li>Let |batch| be « |chunk| ».
 <li>Let |byteSize| be the byte length of |chunk|.
@@ -833,13 +837,31 @@ Stream factories {#factories}
 In this section and the ones that use it, a value <dfn>is a promise</dfn> if it is an Object that has a \[[PromiseState]] internal slot (that is, `IsPromise` returns true). Other thenables are not treated as promises. A value is a <dfn>string value</dfn> if it is an ECMAScript String primitive; String objects are ordinary objects and are handled by the iteration steps below.
 
 <div algorithm>
+To <dfn lt="receive bytes|receiving bytes">receive bytes</dfn> from |source|, an {{ArrayBuffer}}, a {{SharedArrayBuffer}}, or an {{ArrayBufferView}}:
+
+<ol>
+<li>Let |buffer| be |source| if it is an {{ArrayBuffer}} or {{SharedArrayBuffer}}, and |source|'s underlying buffer otherwise.
+<li>If |buffer| is detached, throw a {{TypeError}}.
+<li>If |buffer| is a {{SharedArrayBuffer}} or a resizable {{ArrayBuffer}} (one whose `resizable` property is `true`, including when |source| is a length-tracking view over it):
+    <ol>
+    <li>Let |bytes| be a copy of the bytes that |source| currently covers: the whole of |buffer| if |source| is a buffer, or the view's current byte range otherwise.
+    <li>Return a new {{Uint8Array}} over a new, fixed-length {{ArrayBuffer}} containing |bytes|.
+    </ol>
+<li>If |source| is an {{ArrayBuffer}}, return a new {{Uint8Array}} over the whole of |source| (zero-copy).
+<li>If |source| is a {{Uint8Array}}, return |source|.
+<li>Return a new {{Uint8Array}} over the same buffer region as |source| (zero-copy).
+</ol>
+
+Shared and resizable memory is copied when it is received, so that the stream never holds a view whose contents another agent can change concurrently, or whose length can change, after the data was handed to it. The copy is made at the time of receipt: when {{Stream/from()}} or {{Stream/fromSync()}} is called for a top-level input, when a value is normalized for a yielded or transform output value, and when a chunk is passed to a {{Writer}}. Other buffers are not copied; see the aliasing note in [[#from-method]].
+</div>
+
+<div algorithm>
 To <dfn>normalize a value</dfn> |value| in a |mode| that is either "async" or "sync", run the following steps. They return a list of {{Uint8Array}} objects, which may be empty. In "async" mode they may await.
 
 <ol>
 <li>If |value| is a [=string value=], return « the result of [=UTF-8 encode|UTF-8 encoding=] |value| ».
-<li>If |value| is an {{ArrayBuffer}}, return « a new {{Uint8Array}} over the whole of |value| (zero-copy) ».
-<li>If |value| is a {{Uint8Array}}, return « |value| ».
-<li>If |value| is any other {{ArrayBufferView}}, return « a new {{Uint8Array}} over the same buffer region as |value| (zero-copy) ».
+<li>If |value| is an {{ArrayBuffer}} or a {{SharedArrayBuffer}}, return « the result of [=receiving bytes=] from |value| ».
+<li>If |value| is an {{ArrayBufferView}}, return « the result of [=receiving bytes=] from |value| ».
 <li>If |value| is not an Object, throw a {{TypeError}}.
 <li>If |value| [=is a promise=]:
     <ol>
@@ -877,12 +899,14 @@ The <dfn method for="Stream">from(input)</dfn> method creates an `AsyncIterable<
 <li>If |input| has a method keyed by `Symbol.for('Stream.toAsyncStreamable')`, call that method with |input| as the `this` value and let |result| be the result. If |result| is `null` or `undefined`, throw a {{TypeError}}. If |result| [=is a promise=], return an async iterable that, when first pulled, awaits |result| and then yields the batches of {{Stream/from()}} applied to the resolved value (rejecting with a {{TypeError}} if that value is `null` or `undefined`). Otherwise, return the result of {{Stream/from()}} with |result|. This step takes precedence over the `toStreamable` protocol and the iteration protocols below.
 <li>If |input| has a method keyed by `Symbol.for('Stream.toStreamable')`, call that method with |input| as the `this` value and let |result| be the result. If |result| is `null` or `undefined`, throw a {{TypeError}}. Return the result of {{Stream/from()}} with |result|. This step takes precedence over the iteration protocols below.
 <li>If |input| has a `Symbol.asyncIterator` method, then if |input| is an async iterable created by the implementation that is known to yield only normalized `Uint8Array[]` batches (for example, the `readable` returned by {{Stream/push()}}, or a [=pull pipeline=] returned by {{Stream/pull()}}), the implementation may return |input| itself. Otherwise, return a new `AsyncIterable<Uint8Array[]>` that, when iterated, gets an async iterator from |input| and, for each value |v| it yields, lets |chunks| be the result of [=normalize a value|normalizing=] |v| in "async" mode and, if |chunks| is not empty, yields |chunks| as a batch.
-<li>If |input| has a `Symbol.iterator` method, return a new `AsyncIterable<Uint8Array[]>` that iterates |input| in the same way, except that nested async iterables and the `toAsyncStreamable` protocol are not supported and cause a {{TypeError}} during normalization.
+<li>If |input| has a `Symbol.iterator` method, return a new `AsyncIterable<Uint8Array[]>` that iterates |input| in the same way, except that nested async iterables and the `toAsyncStreamable` protocol are not supported and cause a {{TypeError}} during normalization. Nested promises are still awaited.
 <li>Throw a {{TypeError}}.
 </ol>
 
 When the consumer stops iterating the returned async iterable early, or normalizing a yielded value throws, the iterator obtained from |input| is closed as by AsyncIteratorClose (or IteratorClose), and any error from normalization is propagated to the consumer.
 </div>
+
+Note: For a synchronous iterable |input|, {{Stream/from()}} rejects nested async iterables and objects that have the `toAsyncStreamable` protocol, even when they also have a synchronous interface, whereas {{Stream/fromSync()}} ignores the `toAsyncStreamable` protocol and uses the synchronous interface. A synchronous iterable that yields async values is almost always a mistake (for example, an array of async generators), and reporting it is more useful than silently consuming it as an async source. Code that wants to combine async sources should use {{Stream/merge()}} or an async generator.
 
 Batch boundaries are not significant. A value that normalizes to no chunks produces no batch, so the returned iterable never yields an empty batch, although a batch may contain zero-length chunks (for example, `Stream.from('')` yields one batch containing an empty {{Uint8Array}}). Beyond that, implementations may combine the chunks of consecutive values into one batch, for example to batch synchronous values together, and may split a large batch into several, as long as the sequence of chunks is unchanged. Consumers must not depend on how chunks are grouped into batches.
 
