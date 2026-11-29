@@ -144,11 +144,11 @@ Backpressure {#concept-backpressure}
 
 Backpressure is the mechanism by which a consumer signals to a producer that it should slow down. In this API, backpressure is managed through a <dfn>byte budget</dfn> and [=backpressure policies=].
 
-The internal slots buffer has a byte budget controlling how much data may accumulate. Each write operation occupies one slot. The slot count is elastic: small writes consume little budget so many slots fit; large writes consume more budget so fewer slots fit. A write is accepted when the buffered bytes are below the budget and no earlier write is still waiting, regardless of the write's own size. When the consumer reads, waiting writes are moved into the buffer in order while the budget has capacity. Once accepted, the write consumes budget equal to its byte size, even if this overshoots the remaining budget. The next write then sees the budget exhausted and the [=backpressure policy=] determines what happens.
+The internal buffer of a stream (for a [=push writer=], its [=push writer/slots buffer=]) has a byte budget controlling how much data may accumulate. Each write operation occupies one slot. The slot count is elastic: small writes consume little budget so many slots fit; large writes consume more budget so fewer slots fit. A write is accepted when the buffered bytes are below the budget and no earlier write is still waiting, regardless of the write's own size. When the consumer reads, waiting writes are moved into the buffer in order while the budget has capacity. Once accepted, the write consumes budget equal to its byte size, even if this overshoots the remaining budget. The next write then sees the budget exhausted and the [=backpressure policy=] determines what happens.
 
-The `budget` option specifies the initial byte budget for writers created by {{Stream/push()}}, {{Stream/broadcast()}}, {{Stream/share()}}, and {{Stream/duplex()}}. If not provided, the implementation selects a default that must be at least 16384 bytes (16 KB). The 16384-byte floor applies only to that default: an explicitly provided `budget` must be at least 1, and a `budget` of 0 causes a {{RangeError}}. Implementations may apply a reasonable upper limit.
+The `budget` option specifies the initial byte budget of the buffers created by {{Stream/push()}}, {{Stream/broadcast()}}, {{Stream/share()}}, {{Stream/shareSync()}}, and {{Stream/duplex()}}. If not provided, the implementation selects a default that must be at least 16384 bytes (16 KB). The 16384-byte floor applies only to that default: an explicitly provided `budget` must be at least 1, and a `budget` of 0 causes a {{RangeError}}. Implementations may apply a reasonable upper limit.
 
-The [=byte budget=] is not required to remain fixed for the lifetime of a writer. Implementations may adjust the budget dynamically in response to external factors such as flow control signals, memory pressure, or network conditions. For example, a {{Writer}} backed by a QUIC stream may have a budget governed by the stream's flow control window, which can expand or contract independently of write operations. All backpressure checks evaluate the budget at call time; a budget that increases between writes may cause {{Writer/canWrite}} to transition from `false` to `true` and may resolve pending {{Stream/ondrain()}} promises without any data being consumed.
+The [=byte budget=] is not required to remain fixed for the lifetime of a writer. Implementations may adjust the budget dynamically in response to external factors such as flow control signals, memory pressure, or network conditions. For example, a {{Writer}} backed by a QUIC stream may have a budget governed by the stream's flow control window, which can expand or contract independently of write operations. All backpressure checks evaluate the budget at call time; a budget that increases between writes may cause {{Writer/canWrite}} to transition from `false` to `true` and may resolve pending {{Stream/ondrain()}} promises without any data being consumed. When the [=push writer/budget=] of a [=push writer=] changes, the implementation [=promote pending writes|promotes pending writes=] for the writer and then, if the writer is open and its budget [=push writer/has capacity=], [=notify drain waiters|notifies drain waiters=] with `true`, as a read does.
 
 The [=backpressure policies=] are:
 
@@ -176,7 +176,7 @@ Try-fallback pattern {#concept-try-fallback}
 
 The {{Writer}} interface provides synchronous variants of its write and end methods ({{Writer/writeSync()}}, {{Writer/writevSync()}}, {{Writer/endSync()}}) alongside the async versions. The intended usage is a <dfn>try-fallback pattern</dfn>: attempt the synchronous method first, and if it indicates failure, fall back to the async version. ({{Writer/fail()}} is unconditionally synchronous and does not participate in this pattern.)
 
-For {{Writer/writeSync()}} and {{Writer/writevSync()}}, a return value of `false` indicates the data was not accepted into the slots buffer. For {{Writer/endSync()}}, a return value of −1 indicates the same. In either case, the caller should fall back to the async method and `await` it:
+For {{Writer/writeSync()}} and {{Writer/writevSync()}}, a return value of `false` indicates the data was not accepted into the slots buffer. For {{Writer/endSync()}}, a return value of −1 indicates that the writer could not end synchronously. In either case, the caller should fall back to the async method and `await` it:
 
 ```js
 // Try sync, fall back to async
@@ -377,7 +377,7 @@ The {{Writer}} interface is the API for producing data. See [[#writer-section]] 
 
 The {{Writer/signal}} attribute is optional: a writer that is not created by this specification may omit it, and every algorithm in this specification that reads it treats a value that is not an {{AbortSignal}} as absent.
 
-Note: {{Writer}} is a [=structural interface=]. Any object implementing this interface can serve as a writer. Implementations should support both `Symbol.asyncDispose` and `Symbol.dispose` (calling {{Writer/fail()}} with no argument), enabling both `await using` and `using` syntax.
+Note: {{Writer}} is a [=structural interface=]. Any object implementing this interface can serve as a writer. Implementations should support both `Symbol.asyncDispose` and `Symbol.dispose`, as described in [[#writer-disposal]], enabling both `await using` and `using` syntax.
 
 The SyncWriter interface {#idl-syncwriter}
 ------------------------------------------
@@ -400,7 +400,7 @@ SyncWriter {
 
 The {{SyncWriter}} interface is a synchronous interface for producing data. {{Writer}} is a superset of {{SyncWriter}}: any object implementing {{Writer}} that also provides the `Sync`-suffixed methods satisfies {{SyncWriter}}. This means a single object can serve as both a {{Writer}} (for {{Stream/pipeTo()}}) and a {{SyncWriter}} (for {{Stream/pipeToSync()}}).
 
-Like {{Writer}}, {{SyncWriter}} is a [=structural interface=]. Implementations should support `Symbol.dispose` (calling {{SyncWriter/fail()}} with no argument), enabling `using` syntax.
+Like {{Writer}}, {{SyncWriter}} is a [=structural interface=]. Implementations should support `Symbol.dispose` (calling {{SyncWriter/fail()}} with no argument, which fails the writer with the default reason described in [[#writer-fail]]), enabling `using` syntax.
 
 The <dfn attribute for="SyncWriter">canWrite</dfn>, <dfn attribute for="SyncWriter">signal</dfn>, <dfn method for="SyncWriter">writeSync(chunk)</dfn>, <dfn method for="SyncWriter">writevSync(chunks)</dfn>, <dfn method for="SyncWriter">endSync()</dfn>, and <dfn method for="SyncWriter">fail(reason)</dfn> members have the same meaning as the members of {{Writer}} with the same names, with the adaptations below.
 
@@ -576,11 +576,11 @@ When called, it performs the following steps:
 <li>Let |signal| be |options|["{{PushStreamOptions/signal}}"] if present; otherwise `undefined`.
 <li>Let |writer| be a new [=push writer=] whose [=push writer/budget=] is |budget| and whose [=push writer/policy=] is |backpressure|.
 <li>Let |pipelineController| be the result of [=creating a pipeline controller=] given |signal|.
-<li>Let |bufferIterable| be an async iterable whose iterator, on each `next()` call, returns the result of [=reading from a push writer=] |writer|.
+<li>Let |bufferIterable| be an async iterable whose iterator, on each `next()` call, returns the result of [=reading from a push writer=] |writer|, or, once the consumer has stopped by calling `return()` (see the next step), [=a promise resolved with=] `{ done: true, value: undefined }`.
 <li>Let |readable| be the result of [=compose transform pipeline=] with |bufferIterable|, |transforms|, and |pipelineController|'s signal.
 <li>When the consumer stops iterating |readable| before it completes:
     <ol>
-    <li>If it stopped by calling the iterator's `return()` method, [=AbortController/signal abort=] |pipelineController| and [=cancel a push writer|cancel=] |writer| with no error. This happens when `return()` is called, even if a `next()` call is still pending; that pending call resolves with `{ done: true, value: undefined }`.
+    <li>If it stopped by calling the iterator's `return()` method, [=AbortController/signal abort=] |pipelineController| and [=cancel a push writer|cancel=] |writer| with no error. This happens when `return()` is called, even if a `next()` call is still pending; cancelling |writer| resolves that pending call with `{ done: true, value: undefined }`.
     <li>If it stopped because iterating |readable| threw an error |e| (for example, a transform threw), [=AbortController/signal abort=] |pipelineController| with |e| and [=cancel a push writer|cancel=] |writer| with |e|.
     </ol>
 <li>If |signal| is not `undefined`:
@@ -611,9 +611,10 @@ A <dfn>push writer</dfn> is the {{Writer}} created by {{Stream/push()}}. The wri
 *   A <dfn for="push writer">stored error</dfn>, initially `undefined`.
 *   A [=close promise=], initially null.
 *   A list of pending drain promises, used by [=notify drain waiters=] and the [=drainable protocol=]. It is initially empty.
-*   A <dfn for="push writer">pending read</dfn>: a promise for a waiting call to [=reading from a push writer=], or null. It is initially null.
+*   A <dfn for="push writer">pending reads</dfn> list: a list of promises, one for each waiting call to [=reading from a push writer=], in the order the calls were made. It is initially empty.
 *   A <dfn for="push writer">signal controller</dfn>: an {{AbortController}} or null, initially null. It is created on the first get of {{Writer/signal}}.
 *   A <dfn for="push writer">stopped</dfn> flag, initially false, and a <dfn for="push writer">stop reason</dfn>, initially `undefined`. They record that the writer stopped accepting data for a reason other than {{Writer/end()}}. See [[#writer-signal]].
+*   A <dfn for="push writer">consumer returned</dfn> flag, initially false. It records that the writer was [=cancel a push writer|cancelled=] with no error, because its consumer stopped by calling `return()`.
 
 The [=push writer/budget=] <dfn for="push writer">has capacity</dfn> when the [=push writer/buffered byte count=] is less than the [=push writer/budget=].
 
@@ -628,7 +629,7 @@ To <dfn>stop a push writer</dfn> |writer| with |reason|:
 <li>If |writer|'s [=push writer/signal controller=] is not null, [=AbortController/signal abort=] it with |reason|.
 </ol>
 
-Callers run these steps last, after the writer's state, its pending writes, its [=close promise=], and its drain waiters have been updated, so abort algorithms added to {{Writer/signal}} observe the stopped writer.
+Callers run these steps last, after the writer's state, its pending reads, its pending writes, its [=close promise=], and its drain waiters have been updated, in that order, so abort algorithms added to {{Writer/signal}} observe the stopped writer.
 </div>
 
 <div algorithm>
@@ -645,20 +646,45 @@ To <dfn>promote pending writes</dfn> for a [=push writer=] |writer|: while |writ
 To <dfn>read from a push writer</dfn> |writer|, run the following steps. They return a promise for an iterator result.
 
 <ol>
+<li>If |writer|'s [=push writer/pending reads=] list is empty, let |result| be the result of [=try to read from a push writer|trying to read=] from |writer|. If |result| is not "pending", return |result|.
+<li>Let |p| be a new promise, append |p| to |writer|'s [=push writer/pending reads=], and return |p|.
+</ol>
+
+Reads are settled in the order they were made: a read made while earlier reads are waiting waits behind them, even if data has become available.
+</div>
+
+<div algorithm>
+To <dfn>try to read from a push writer</dfn> |writer|, run the following steps. They return a promise for an iterator result, or "pending".
+
+<ol>
 <li>If |writer|'s [=push writer/slots buffer=] is not empty:
     <ol>
     <li>Dequeue the oldest batch from the [=push writer/slots buffer=] and subtract its byte size from the [=push writer/buffered byte count=]. The implementation may instead dequeue several or all of the buffered batches, in order, and concatenate them into a single batch.
     <li>[=Promote pending writes=] for |writer|.
     <li>If |writer|'s [=push writer/state=] is "open" and its [=push writer/budget=] [=push writer/has capacity=], [=notify drain waiters=] for |writer| with `true`.
+    <li>If |writer|'s [=push writer/state=] is "[=closing=]" and |writer| is [=push writer/drained=], set |writer|'s [=push writer/state=] to "closed" and resolve |writer|'s [=close promise=] with |writer|'s [=push writer/total byte count=]. The batch being returned is the last one, so all of the data has been delivered.
     <li>Return [=a promise resolved with=] an iterator result whose value is the batch and whose done is `false`.
     </ol>
 <li>If |writer|'s [=push writer/state=] is "errored", return [=a promise rejected with=] |writer|'s [=push writer/stored error=].
 <li>If |writer|'s [=push writer/state=] is "[=closing=]" and |writer| is [=push writer/drained=], set |writer|'s [=push writer/state=] to "closed" and resolve |writer|'s [=close promise=] with |writer|'s [=push writer/total byte count=].
 <li>If |writer|'s [=push writer/state=] is "closed", return [=a promise resolved with=] an iterator result whose value is `undefined` and whose done is `true`.
-<li>Otherwise, set |writer|'s [=push writer/pending read=] to a new promise |p|. When data is enqueued into the [=push writer/slots buffer=] or the [=push writer/state=] changes, set the [=push writer/pending read=] to null and resolve |p| with the result of running these steps again. Return |p|.
+<li>Return "pending".
 </ol>
 
 Data that is in the [=push writer/slots buffer=] when the writer becomes errored is still delivered: the consumer reads the buffered batches first, and the following read rejects with the stored error.
+</div>
+
+<div algorithm>
+To <dfn>resume pending reads</dfn> of a [=push writer=] |writer|, run these steps whenever data is enqueued into its [=push writer/slots buffer=] or its [=push writer/state=] changes:
+
+<ol>
+<li>While |writer|'s [=push writer/pending reads=] list is not empty:
+    <ol>
+    <li>Let |result| be the result of [=try to read from a push writer|trying to read=] from |writer|.
+    <li>If |result| is "pending", return.
+    <li>Remove the first promise from |writer|'s [=push writer/pending reads=] and resolve it with |result|.
+    </ol>
+</ol>
 </div>
 
 <div algorithm>
@@ -668,7 +694,8 @@ To <dfn>cancel a push writer</dfn> |writer|, optionally with an error |e|:
 <li>If |writer|'s [=push writer/state=] is "closed" or "errored", return.
 <li>Let |consumerThrew| be `true` if |e| was given, and `false` otherwise.
 <li>If |e| was not given, set |e| to a new {{TypeError}} indicating that the consumer stopped reading.
-<li>Set |writer|'s [=push writer/state=] to "errored" and its [=push writer/stored error=] to |e|.
+<li>Remove every promise from |writer|'s [=push writer/pending reads=], in order, and resolve each with an iterator result whose value is `undefined` and whose done is `true` if |consumerThrew| is `false`, or reject each with |e| otherwise.
+<li>Set |writer|'s [=push writer/state=] to "errored" and its [=push writer/stored error=] to |e|. If |consumerThrew| is `false`, set |writer|'s [=push writer/consumer returned=] flag to true.
 <li>Empty the [=push writer/slots buffer=] and set the [=push writer/buffered byte count=] to 0.
 <li>Reject the promise of every pending write in the [=push writer/pending writes queue=] with |e|, and empty the queue.
 <li>If |writer|'s [=close promise=] is not null, reject it with |e|.
@@ -677,7 +704,7 @@ To <dfn>cancel a push writer</dfn> |writer|, optionally with an error |e|:
 </ol>
 </div>
 
-Note: A push writer whose consumer has stopped reading is errored, so later writes reject. When the consumer stopped by calling `return()`, drain waiters are resolved with `false` (there is no consumer left to drain the buffer), not rejected.
+Note: A push writer whose consumer has stopped reading is errored, so later writes reject. When the consumer stopped by calling `return()`, a read still pending resolves with `{ done: true, value: undefined }`, and drain waiters are resolved with `false` (there is no consumer left to drain the buffer), not rejected. A writer whose [=close promise=] has already resolved, because the consumer read the last batch before stopping, is closed and is not affected.
 
 ### Byte count ### {#push-writer-byte-count}
 
@@ -719,7 +746,7 @@ The <dfn attribute for="Writer">signal</dfn> attribute, on getting, runs the fol
 
 Every get returns the same {{AbortSignal}}. Because the signal is only created on the first get, a writer whose {{Writer/signal}} is never read does not allocate one. If the writer has already stopped when {{Writer/signal}} is first read, the signal is created already aborted, with the same reason it would have been aborted with.
 
-Note: If {{Writer/fail()}} was called with no argument, the writer's [=push writer/stop reason=] is `undefined`, and the signal's abort reason is therefore an "{{AbortError}}" {{DOMException}}, as for {{AbortController/abort()}} with no argument.
+Note: If {{Writer/fail()}} was called with no argument, the writer's [=push writer/stored error=] and [=push writer/stop reason=] are the default reason that {{Writer/fail()}} creates, so the signal's abort reason is the same value that later writes reject with.
 
 <div class="example">
 ```js
@@ -738,7 +765,7 @@ The <dfn method for="Writer">write(chunk, options)</dfn> method writes a single 
 
 <ol>
 <li>If |chunk| is a {{USVString}}, set |chunk| to the result of [=UTF-8 encode|UTF-8 encoding=] |chunk|. Otherwise, set |chunk| to the result of [=receiving bytes=] from |chunk|; if this throws, return [=a promise rejected with=] the exception.
-<li>If the writer is [=closing=] or closed, return [=a promise rejected with=] a {{TypeError}}.
+<li>If the writer is [=closing=] or closed, return [=a promise rejected with=] the writer's [=push writer/stop reason=] if its [=push writer/stopped=] flag is true (a [=broadcast channel=]'s writer closed by {{Broadcast/cancel()}}), or with a {{TypeError}} otherwise.
 <li>If the writer is errored, return [=a promise rejected with=] the [=push writer/stored error=].
 <li>If |options|["{{WriteOptions/signal}}"] is present and [=AbortSignal/aborted=], return [=a promise rejected with=] its abort reason.
 <li>Let |batch| be « |chunk| ».
@@ -758,12 +785,16 @@ To <dfn>write a batch</dfn> |batch| with byte size |byteSize| and optional signa
     <li>If `"drop-oldest"`: dequeue the oldest batch from the [=push writer/slots buffer=] (subtracting its byte size from the [=push writer/buffered byte count=]) repeatedly until the [=push writer/budget=] [=push writer/has capacity=], enqueue |batch|, add |byteSize| to the [=push writer/buffered byte count=] and to the [=push writer/total byte count=], and return [=a promise resolved with=] `undefined`.
     <li>If `"drop-newest"`: discard |batch|, add |byteSize| to the [=push writer/total byte count=], and return [=a promise resolved with=] `undefined`.
     <li>If `"strict"` and the [=push writer/pending writes queue=] already contains one write, return [=a promise rejected with=] a {{RangeError}}.
-    <li>Otherwise (`"strict"` with an empty queue, or `"unbounded"`): let |p| be a new promise, enqueue a pending write consisting of |batch|, |byteSize|, and |p| into the [=push writer/pending writes queue=], and return |p|. |p| resolves when the batch is [=promote pending writes|promoted=] into the slots buffer.
+    <li>Otherwise (`"strict"` with an empty queue, or `"unbounded"`):
+        <ol>
+        <li>Let |p| be a new promise, and enqueue a pending write consisting of |batch|, |byteSize|, and |p| into the [=push writer/pending writes queue=]. |p| resolves when the batch is [=promote pending writes|promoted=] into the slots buffer.
+        <li>If |signal| is given, [=AbortSignal/add=] the following abort steps to |signal|: if the pending write is still in the [=push writer/pending writes queue=], remove it and reject |p| with |signal|'s abort reason. The writer remains open; subsequent writes may still succeed.
+        <li>Return |p|.
+        </ol>
     </ol>
-<li>If a pending write was enqueued and |signal| is given, [=AbortSignal/add=] the following abort steps to |signal|: if the pending write is still in the [=push writer/pending writes queue=], remove it and reject |p| with |signal|'s abort reason. The writer remains open; subsequent writes may still succeed.
 </ol>
 
-Enqueuing a batch into the [=push writer/slots buffer=] resumes a [=push writer/pending read=], if any.
+Enqueuing a batch into the [=push writer/slots buffer=] [=resume pending reads|resumes pending reads=], if any.
 </div>
 
 ### `Writer.writev()` ### {#writer-writev}
@@ -797,11 +828,11 @@ A return of `false` means the data was not accepted into the slots buffer. This 
 
 The <dfn method for="Writer">writevSync(chunks)</dfn> method performs the same steps but enqueues the full batch as a single slot with |byteSize| equal to the sum of all chunks' byte lengths. Like {{Writer/writev()}}, the operation is all-or-nothing: it returns `true` only if all chunks are accepted, or `false` if none are. A return of `false` is the signal to use the [=try-fallback pattern=] and await {{Writer/writev()}}.
 
-Note: A write whose total byte size is 0, such as `writeSync('')` or `writev([])`, always succeeds while the writer is open, even when the budget is exhausted, and never produces an empty batch for the consumer.
+Note: A write whose total byte size is 0, such as `writeSync('')` or `writev([])`, always succeeds while the writer is open, even when the budget is exhausted (unless the signal passed to {{Writer/write()}} or {{Writer/writev()}} is already aborted), and never produces an empty batch for the consumer.
 
 ### `Writer.end()` / `Writer.endSync()` ### {#writer-end}
 
-A writer in the <dfn>closing</dfn> state has had {{Writer/end()}} called while data was still buffered or pending, and has not yet delivered that data to the consumer. On entering the [=closing=] state, a writer creates its <dfn>close promise</dfn>, which resolves with the [=push writer/total byte count=] when the consumer has read all of the data and the writer becomes closed, or rejects if the writer becomes errored while [=closing=].
+A writer in the <dfn>closing</dfn> state has had {{Writer/end()}} called while data was still buffered or pending, and has not yet delivered that data to the consumer. On entering the [=closing=] state, a writer creates its <dfn>close promise</dfn>, which resolves with the [=push writer/total byte count=] when all of the data has been delivered to the consumer, that is, when the last batch has been returned from a read, and the writer becomes closed. It rejects if the writer becomes errored while [=closing=], or, for a [=broadcast channel=]'s writer, if the broadcast is cancelled while the writer is [=closing=] (see [[#broadcast-cancel]]). A consumer that reads the last batch and then stops, for example by calling `return()`, does not cause it to reject.
 
 While [=closing=], the writer accepts no more data: {{Writer/canWrite}} is `null`, {{Writer/write()}} and {{Writer/writev()}} return promises rejected with a {{TypeError}}, {{Writer/writeSync()}} and {{Writer/writevSync()}} return `false`, {{Writer/endSync()}} returns −1, and {{Writer/end()}} returns the [=close promise=] (or, when given a signal, a promise that follows it). Writes that were already in the [=push writer/pending writes queue=] when {{Writer/end()}} was called are still delivered, before the end of the stream.
 
@@ -811,11 +842,12 @@ The <dfn method for="Writer">end(options)</dfn> method signals end-of-stream and
 <ol>
 <li>Let |signal| be |options|["{{WriteOptions/signal}}"] if present; otherwise `undefined`.
 <li>If the writer is errored, return [=a promise rejected with=] the [=push writer/stored error=].
+<li>If the writer is closed and its [=push writer/stopped=] flag is true (a cancelled [=broadcast channel=]'s writer), return [=a promise rejected with=] its [=push writer/stop reason=].
 <li>If the writer is closed, return [=a promise resolved with=] the [=push writer/total byte count=] (idempotent).
 <li>If |signal| is not `undefined` and is [=AbortSignal/aborted=], return [=a promise rejected with=] its abort reason. The writer's state is not changed.
 <li>If the writer is open:
     <ol>
-    <li>If the writer is [=push writer/drained=], set its [=push writer/state=] to "closed", [=notify drain waiters=] with `false`, and return [=a promise resolved with=] the [=push writer/total byte count=]. The consumer's next read reports the end of the stream.
+    <li>If the writer is [=push writer/drained=], set its [=push writer/state=] to "closed", [=resume pending reads=] of the writer, [=notify drain waiters=] with `false`, and return [=a promise resolved with=] the [=push writer/total byte count=]. The consumer's next read reports the end of the stream.
     <li>Otherwise, set its [=push writer/state=] to "[=closing=]", set its [=close promise=] to a new promise, and [=notify drain waiters=] with `false`. The end of the stream is ordered after all data in the [=push writer/slots buffer=] and the [=push writer/pending writes queue=].
     </ol>
 <li>If |signal| is `undefined`, return the writer's [=close promise=].
@@ -829,8 +861,8 @@ Aborting the signal passed to {{Writer/end()}} only rejects the promise returned
 The <dfn method for="Writer">endSync()</dfn> method attempts synchronous end-of-stream. Returns the [=push writer/total byte count=] (≥ 0) on success, or −1 if the writer cannot end synchronously for any reason. A return of −1 is the signal to use the [=try-fallback pattern=] and await {{Writer/end()}}.
 
 <ol>
-<li>If the writer is closed, return the [=push writer/total byte count=] (idempotent).
-<li>If the writer is open and [=push writer/drained=], set its [=push writer/state=] to "closed", [=notify drain waiters=] with `false`, and return the [=push writer/total byte count=].
+<li>If the writer is closed and its [=push writer/stopped=] flag is false, return the [=push writer/total byte count=] (idempotent).
+<li>If the writer is open and [=push writer/drained=], set its [=push writer/state=] to "closed", [=resume pending reads=] of the writer, [=notify drain waiters=] with `false`, and return the [=push writer/total byte count=].
 <li>Return −1.
 </ol>
 
@@ -841,15 +873,16 @@ Note: No assumption should be made about why `endSync()` returns −1. The write
 
 ### `Writer.fail()` ### {#writer-fail}
 
-<div algorithm>
+<div algorithm="fail(reason)">
 The <dfn method for="Writer">fail(reason)</dfn> method puts the writer into a terminal error state synchronously.
 
 <ol>
 <li>If the writer is errored or closed, return.
+<li>If |reason| was not given or is `undefined`, set |reason| to the <dfn>default fail reason</dfn>: a new implementation-defined error object.
 <li>Set the writer's [=push writer/state=] to "errored" and its [=push writer/stored error=] to |reason|.
-<li>If the writer's [=close promise=] is not null (the writer was [=closing=]), reject it with |reason|.
+<li>[=Resume pending reads=] of the writer. Because the [=push writer/slots buffer=] is empty while reads are pending, each of them rejects with |reason|.
 <li>Reject the promise of every pending write in the [=push writer/pending writes queue=] with |reason|, and empty the queue.
-<li>If there is a [=push writer/pending read=], reject it with |reason|.
+<li>If the writer's [=close promise=] is not null (the writer was [=closing=]), reject it with |reason|.
 <li>[=Reject drain waiters=] with |reason|.
 <li>[=Stop a push writer|Stop=] the writer with |reason|.
 </ol>
@@ -858,6 +891,8 @@ Batches already in the [=push writer/slots buffer=] are not discarded: the consu
 </div>
 
 Note: `fail()` is unconditionally synchronous. If called while the writer is [=closing=], it short-circuits the graceful drain initiated by {{Writer/end()}}.
+
+Note: Because `fail()` with no argument stores the [=default fail reason=], later writes reject with, {{Writer/signal}} aborts with, and {{Stream/pipeToSync()}} throws the same error object, never `undefined`. An "{{AbortError}}" {{DOMException}} is a reasonable choice of default fail reason, and of the default reason of {{DuplexChannel/abort()}}.
 
 ### Drain ### {#writer-drain}
 
@@ -869,15 +904,15 @@ The {{Writer}} objects created by this specification implement the [=drainable p
 <li>Let |p| be a new promise, append it to the writer's list of pending drain promises, and return |p|.
 </ol>
 
-Note: A pending drain promise resolves with `true` when the consumer reads enough data for the budget to have capacity, resolves with `false` when the writer stops accepting data without an error ({{Writer/end()}} was called, or the consumer stopped by calling `return()`), and rejects when the writer is failed. A call made after the writer has stopped accepting data returns `null`, including when it is errored, so a producer that must distinguish an error from a normal end should check the result of its last write or of {{Writer/end()}}.
+Note: A pending drain promise resolves with `true` when the consumer reads enough data for the budget to have capacity. It resolves with `false` when the writer stops accepting data in any way other than failing: {{Writer/end()}} was called (the writer is [=closing=] or closed), the consumer stopped by calling `return()` (see the note after [=cancel a push writer=]), or, for a [=broadcast channel=], the broadcast was cancelled. It rejects when the writer is failed, by {{Writer/fail()}} (including through an aborted signal) or because its consumer errored. A call made after the writer has stopped accepting data returns `null`, including when it is errored, so a producer that must distinguish an error from a normal end should check the result of its last write or of {{Writer/end()}}.
 
 ### Disposal ### {#writer-disposal}
 
 Implementations of {{Writer}} should support both `Symbol.asyncDispose` and `Symbol.dispose`:
 
-*   `Symbol.asyncDispose`: If the writer is open, calls {{Writer/fail()}} with no argument and returns a resolved promise. If the writer is [=closing=] (end was called, draining), returns the [=close promise=], allowing the graceful drain to complete. If the writer is closed or errored, returns a resolved promise.
+*   `Symbol.asyncDispose`: If the writer is open, calls {{Writer/fail()}} with no argument, which fails it with the [=default fail reason=], and returns a resolved promise. If the writer is [=closing=] (end was called, draining), returns the [=close promise=], allowing the graceful drain to complete. If the writer is closed or errored, returns a resolved promise.
 
-*   `Symbol.dispose`: Calls {{Writer/fail()}} with no argument unconditionally (cannot wait for drain).
+*   `Symbol.dispose`: Calls {{Writer/fail()}} with no argument unconditionally (cannot wait for drain), which fails an open or [=closing=] writer with the [=default fail reason=].
 
 
 Stream factories {#factories}
@@ -1490,7 +1525,7 @@ The <dfn method for="Stream">ondrain(drainable)</dfn> method waits for a {{Write
 <ol>
 <li>If |drainable| does not have a method keyed by `Symbol.for('Stream.drainableProtocol')`, return `null`.
 <li>Let |result| be the result of calling that method on |drainable|.
-<li>Return |result|, which is: `null` if drain is not applicable; a promise resolving to `true` when the buffered bytes fall below the [=byte budget=]; a promise resolving to `false` if the writer closes while waiting; or a promise that rejects if the writer errors.
+<li>Return |result|, which is: `null` if drain is not applicable; a promise resolving to `true` when the buffered bytes fall below the [=byte budget=]; a promise resolving to `false` if, while waiting, the writer stops accepting data in any way other than failing (for example, {{Writer/end()}} is called or the consumer stops by calling `return()`); or a promise that rejects if, while waiting, the writer is failed or its consumer errors. See [[#writer-drain]].
 </ol>
 </div>
 
@@ -1821,7 +1856,7 @@ Drainable protocol {#protocol-drainable}
 <dl>
   <dt>`Symbol.for('Stream.drainableProtocol')`</dt>
   <dd>
-    A method implementing the <dfn>drainable protocol</dfn>, returning `null` or a promise resolving to a boolean. Used by {{Stream/ondrain()}} to wait for the [=byte budget=] to have capacity. Return values: `null` if drain is not applicable; promise resolving to `true` when the buffered bytes fall below the [=byte budget=]; promise resolving to `false` if the writer stops accepting data without an error while waiting; promise rejecting if the writer errors while waiting. {{Writer}} objects returned by {{Stream/push()}}, {{Stream/broadcast()}}, and {{Stream/duplex()}} implement this protocol as described in [[#writer-drain]].
+    A method implementing the <dfn>drainable protocol</dfn>, returning `null` or a promise resolving to a boolean. Used by {{Stream/ondrain()}} to wait for the [=byte budget=] to have capacity. Return values: `null` if drain is not applicable; promise resolving to `true` when the buffered bytes fall below the [=byte budget=]; promise resolving to `false` if, while waiting, the writer stops accepting data in any way other than failing (for example, {{Writer/end()}} is called, including while data is still buffered, or the consumer stops by calling `return()`); promise rejecting if, while waiting, the writer is failed or its consumer errors. {{Writer}} objects returned by {{Stream/push()}}, {{Stream/broadcast()}}, and {{Stream/duplex()}} implement this protocol as described in [[#writer-drain]].
   </dd>
 </dl>
 
