@@ -1861,13 +1861,22 @@ Duplex channels {#duplex-section}
 The <dfn method for="Stream">duplex(options)</dfn> method creates a pair of connected {{DuplexChannel}} objects for bidirectional communication, similar to Unix `socketpair()`.
 
 <ol>
-<li>Let |sharedBudget| be |options|["{{DuplexOptions/budget}}"] and |sharedBP| be |options|["{{DuplexOptions/backpressure}}"].
-<li>Let |aOpts| be |options|["{{DuplexOptions/a}}"] merged with shared defaults (using |sharedBudget| and |sharedBP|), and |bOpts| be |options|["{{DuplexOptions/b}}"] merged with shared defaults.
-<li>Create [=push stream=] A→B with |aOpts| settings, yielding |writerA| and |readableAB|.
-<li>Create [=push stream=] B→A with |bOpts| settings, yielding |writerB| and |readableBA|.
+<li>If |options|["{{DuplexOptions/budget}}"] is present and is 0, throw a {{RangeError}}, even if both directions override it.
+<li>For each |d| of « "{{DuplexOptions/a}}", "{{DuplexOptions/b}}" », determine the settings of direction |d| as follows, where |dirOptions| is |options|[|d|] if present, or an empty {{DuplexDirectionOptions}} dictionary otherwise:
+    <ol>
+    <li>Let |budget|<sub>|d|</sub> be |dirOptions|["{{DuplexDirectionOptions/budget}}"] if present; otherwise |options|["{{DuplexOptions/budget}}"] if present; otherwise an implementation-defined default that must be at least 16384 bytes.
+    <li>If |budget|<sub>|d|</sub> is 0, throw a {{RangeError}}.
+    <li>Let |backpressure|<sub>|d|</sub> be |dirOptions|["{{DuplexDirectionOptions/backpressure}}"] if present; otherwise |options|["{{DuplexOptions/backpressure}}"] (which defaults to `"strict"`).
+    </ol>
+<li>Create a [=push stream=] A→B, as {{Stream/push()}} does with no transforms and no signal, whose writer's [=push writer/budget=] is |budget|<sub>a</sub> and whose [=push writer/policy=] is |backpressure|<sub>a</sub>, yielding |writerA| and |readableAB|.
+<li>Create a [=push stream=] B→A in the same way, with |budget|<sub>b</sub> and |backpressure|<sub>b</sub>, yielding |writerB| and |readableBA|.
 <li>Let |channelA| be a new {{DuplexChannel}} with writer |writerA| (writes go to B), readable |readableBA| (reads come from B). Calling {{DuplexChannel/close()}} on |channelA| [=close a duplex channel|closes=] it with |writerA| and |readableBA|, and calling {{DuplexChannel/abort()}} on it [=abort a duplex channel|aborts=] it with |writerA|, |readableBA|, and the given reason.
 <li>Let |channelB| be a new {{DuplexChannel}} with writer |writerB| (writes go to A), readable |readableAB| (reads come from A). Calling {{DuplexChannel/close()}} on |channelB| [=close a duplex channel|closes=] it with |writerB| and |readableAB|, and calling {{DuplexChannel/abort()}} on it [=abort a duplex channel|aborts=] it with |writerB|, |readableAB|, and the given reason.
-<li>If |options|["{{DuplexOptions/signal}}"] is present, register an abort handler that calls {{Writer/fail()}} on both writers with the signal's abort reason.
+<li>If |options|["{{DuplexOptions/signal}}"] is present, let |signal| be it, and let |abortSteps| be the following steps: call |writerA|.{{Writer/fail()}} and then |writerB|.{{Writer/fail()}}, each with |signal|'s abort reason.
+    <ol>
+    <li>If |signal| is [=AbortSignal/aborted=], run |abortSteps|. Both writers are then already errored, as when the signal passed to {{Stream/push()}} or {{Stream/broadcast()}} is already aborted.
+    <li>Otherwise, [=AbortSignal/add=] |abortSteps| to |signal|.
+    </ol>
 <li>Return « |channelA|, |channelB| ».
 </ol>
 </div>
@@ -1876,13 +1885,17 @@ The <dfn method for="Stream">duplex(options)</dfn> method creates a pair of conn
 To <dfn>close a duplex channel</dfn> |channel| with its writer |writer| and its readable |readable|:
 
 <ol>
+<li>If |channel| has already been closed, return the promise |p| returned by the first call, even if |channel| has been aborted since.
 <li>If |channel| has been aborted, return [=a promise resolved with=] `undefined`.
-<li>If |channel| has already been closed, return the promise returned by the first call.
+<li>Mark |channel| as closed. Later calls return the promise |p| created below.
 <li>Stop |readable|: if an iterator has been obtained from it and has not completed, call that iterator's `return()` method; otherwise, mark |readable| so that it yields no data. Either way, [=cancel a push writer|cancel=] the [=push writer=] that feeds |readable| (the other end's writer), so later writes at the other end reject.
-<li>Return the result of calling |writer|.{{Writer/end()}}.
+<li>Let |endPromise| be the result of calling |writer|.{{Writer/end()}}.
+<li>Return a new promise |p| that resolves with `undefined` when |endPromise| fulfills, and, when |endPromise| rejects with |e|: resolves with `undefined` if |writer|'s [=push writer/consumer returned=] flag is true (it was [=cancel a push writer|cancelled=] with no error because its consumer, the other end, stopped by calling `return()`, which includes the other end being closed), and rejects with |e| otherwise.
 </ol>
 
-The returned promise resolves with the byte count when the other end has read everything written to |writer|, and rejects if |writer| is errored, for example because the {{DuplexOptions/signal}} aborted. If the other end never reads, the promise does not settle; to close without waiting, call {{DuplexChannel/abort()}} instead.
+The returned promise resolves with `undefined`, not with the byte count that {{Writer/end()}} reports, when the other end has read everything written to |writer|, or when the other end stopped reading, for example because it was closed first. Closing both ends therefore succeeds in either order, so two `await using` declarations for the two ends of a channel do not throw. The promise rejects if |writer| is errored for any other reason, for example because the {{DuplexOptions/signal}} aborted or the other end was aborted. If the other end never reads, the promise does not settle; to close without waiting, call {{DuplexChannel/abort()}} instead.
+
+Note: Because {{DuplexChannel/close()}} waits until the other end has read everything written to |writer|, `await using` declarations for both ends of a channel in the same scope can hang. Declarations are disposed in reverse order, so with `await using a = …, b = …;`, `b` is closed first; if `b`'s writer still holds data that `a` never reads, `b`'s close promise never settles and `a` is never disposed. Code that holds both ends should read the remaining data at each end, or call {{DuplexChannel/abort()}} on one end, before leaving the scope.
 </div>
 
 <div algorithm>
@@ -1891,13 +1904,16 @@ To <dfn>abort a duplex channel</dfn> |channel| with its writer |writer|, its rea
 <ol>
 <li>If |channel| has been aborted, return [=a promise resolved with=] `undefined`.
 <li>Mark |channel| as aborted.
-<li>If |reason| is `undefined`, set |reason| to a new "{{AbortError}}" {{DOMException}}.
-<li>Call |writer|.{{Writer/fail()}} with |reason|. If |channel| was closing, this rejects the promise returned by {{DuplexChannel/close()}} with |reason|. If |writer| has already closed, this has no effect.
-<li>Stop |readable| as in [=close a duplex channel=], except that the [=push writer=] that feeds |readable| is [=cancel a push writer|cancelled=] with |reason|, so the other end's pending and later writes, and its drain waiters, reject with |reason|. If the other end's writer has already closed, this has no effect.
+<li>If |reason| is `undefined`, set |reason| to a new implementation-defined error object, as {{Writer/fail()}} does for its [=default fail reason=].
+<li>Call |writer|.{{Writer/fail()}} with |reason|. If {{DuplexChannel/close()}} was called on |channel| and |writer| has not already closed or errored, this rejects the promise returned by {{DuplexChannel/close()}} with |reason|. If |writer| has already closed or errored, this has no effect.
+<li>Let |peerWriter| be the [=push writer=] that feeds |readable| (the other end's writer). If |peerWriter| has not already closed or errored, [=cancel a push writer|cancel=] it with |reason|, except that its [=push writer/pending reads=], which are this end's pending reads of |readable|, resolve with `{ done: true, value: undefined }` instead of rejecting. The other end's pending and later writes, and its drain waiters, then reject with |reason|.
+<li>Stop |readable| as in [=close a duplex channel=]. Because |peerWriter| has already been cancelled, closed, or errored, the cancel with no error that stopping |readable| performs has no effect, and later reads of |readable| return `{ done: true, value: undefined }`.
 <li>Return [=a promise resolved with=] `undefined`.
 </ol>
 
-{{DuplexChannel/abort()}} does not wait for the other end. Afterwards, {{DuplexChannel/close()}} returns a promise resolved with `undefined`, so an `await using` declaration that disposes an aborted channel does not throw. Data already buffered for the other end is still delivered to it before it observes |reason|, as for {{Writer/fail()}}.
+Note: An "{{AbortError}}" {{DOMException}} is a reasonable choice of default reason for {{DuplexChannel/abort()}}, as it is for the [=default fail reason=].
+
+{{DuplexChannel/abort()}} does not wait for the other end. Afterwards, if {{DuplexChannel/close()}} had not been called before, {{DuplexChannel/close()}} returns a promise resolved with `undefined`, so an `await using` declaration that disposes an aborted channel does not throw. Data already buffered for the other end is still delivered to it before it observes |reason|, as for {{Writer/fail()}}.
 </div>
 
 Example:
