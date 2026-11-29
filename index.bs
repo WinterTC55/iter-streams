@@ -470,7 +470,7 @@ SyncShare {
 };
 </pre>
 
-The {{SyncShare}} interface is the synchronous counterpart of {{Share}}. Its <dfn attribute for="SyncShare">consumerCount</dfn> attribute returns the number of consumers currently registered with the share. Its <dfn method for="SyncShare">pull(...args)</dfn> method accepts an optional sequence of sync transforms and returns an object conforming to `Iterable<Uint8Array[]>`. Its <dfn method for="SyncShare">cancel(reason)</dfn> method behaves as {{Share/cancel()}} does. See [[#sharesync-method]].
+The {{SyncShare}} interface is the synchronous counterpart of {{Share}}. Its <dfn attribute for="SyncShare">consumerCount</dfn> attribute returns the number of consumers currently registered with the share. Its {{SyncShare/pull()}} method accepts an optional sequence of sync transforms and returns an object conforming to `Iterable<Uint8Array[]>`. Its <dfn method for="SyncShare">cancel(reason)</dfn> method behaves as {{Share/cancel()}} does. See [[#sharesync-method]] and [[#syncshare-pull]].
 
 Note: Like {{Share}}, {{SyncShare}} is a [=structural interface=]. Implementations should support `Symbol.dispose`, calling {{SyncShare/cancel()}} with no argument.
 
@@ -1573,7 +1573,7 @@ The <dfn method for="Stream">broadcast(options)</dfn> method creates a [=broadca
 <li>If |options|["{{BroadcastOptions/budget}}"] is present and is 0, throw a {{RangeError}}.
 <li>Let |budget| be |options|["{{BroadcastOptions/budget}}"] if present; otherwise an implementation-defined default that must be at least 16384 bytes.
 <li>Let |backpressure| be |options|["{{BroadcastOptions/backpressure}}"].
-<li>Create a shared circular buffer with [=byte budget=] |budget|.
+<li>Create a shared buffer with [=byte budget=] |budget|.
 <li>Let |writer| be a new {{Writer}} backed by the shared buffer with |backpressure| policy.
 <li>Let |broadcast| be a new {{Broadcast}} object backed by the shared buffer.
 <li>Let |signal| be |options|["{{BroadcastOptions/signal}}"] if present; otherwise `undefined`.
@@ -1581,7 +1581,7 @@ The <dfn method for="Stream">broadcast(options)</dfn> method creates a [=broadca
     <ol>
     <li>Let |abortSteps| be the following steps: call |writer|.{{Writer/fail()}} with |signal|'s abort reason, and then call |broadcast|.{{Broadcast/cancel()}} with |signal|'s abort reason.
     <li>If |signal| is [=AbortSignal/aborted=], run |abortSteps|.
-    <li>Otherwise, [=AbortSignal/add=] |abortSteps| to |signal|.
+    <li>Otherwise, [=AbortSignal/add=] |abortSteps| to |signal|. Once the writer is closed or errored and no consumers remain, or the broadcast is cancelled, these steps are removed from |signal|.
     </ol>
 <li>Return «[ "writer" → |writer|, "broadcast" → |broadcast| ]».
 </ol>
@@ -1589,9 +1589,11 @@ The <dfn method for="Stream">broadcast(options)</dfn> method creates a [=broadca
 
 Aborting the {{BroadcastOptions/signal}} errors the writer and cancels the [=broadcast channel=], both with the abort reason. The writer enters the errored state, as it does when the signal passed to {{Stream/push()}} aborts: its pending writes and its [=close promise=] (if any) reject with the abort reason, drain waiters are rejected, and later writes reject with the abort reason (or, for {{Writer/writeSync()}} and {{Writer/writevSync()}}, return `false`). Because the writer is already errored, the subsequent {{Broadcast/cancel()}} does not close it; it rejects every consumer's pull with the abort reason, and consumers added later are already errored. An abort is a failure, so the writer is not reported as closed: unlike an explicit {{Broadcast/cancel()}}, it leaves no indication that the producer finished normally. If the signal is already aborted when {{Stream/broadcast()}} is called, the returned writer is already errored and the returned broadcast is already cancelled. Aborting has no effect if the broadcast has already been cancelled. Once the writer is closed or errored and no consumers remain, the abort steps are removed from the signal, and aborting it afterwards has no effect.
 
+Note: On an abort, {{Stream/broadcast()}} differs from {{Stream/push()}} and {{Stream/duplex()}}. Aborting the signal passed to {{Stream/push()}} or {{Stream/duplex()}} fails the writer, and the consumer still reads the data already buffered before it observes the abort reason. Aborting the signal passed to {{Stream/broadcast()}} also cancels the broadcast, which discards the buffered data, so consumers observe the abort reason at their next pull even if they had unread data. A producer that wants the consumers to receive the buffered data before the error should call {{Writer/fail()}} instead.
+
 ### Broadcast backpressure ### {#broadcast-backpressure}
 
-Backpressure in a [=broadcast channel=] is governed entirely by the **slowest consumer**. Each consumer maintains a cursor into the shared circular buffer. The {{Writer/canWrite}} state of the broadcast's {{Writer}} is determined by the consumer whose cursor is furthest behind: the consumer with the most unconsumed bytes.
+Backpressure in a [=broadcast channel=] is governed entirely by the **slowest consumer**. Each consumer maintains a cursor into the shared buffer. The {{Writer/canWrite}} state of the broadcast's {{Writer}} is determined by the consumer whose cursor is furthest behind: the consumer with the most unconsumed bytes.
 
 Concretely:
 
@@ -1601,13 +1603,45 @@ Concretely:
 
 *   Faster consumers that have already read all available data will wait for the next write. They are never the bottleneck.
 
-*   When a slow consumer detaches (its iterator returns or throws), backpressure is immediately recalculated based on the remaining consumers. This may unblock pending writes if the detached consumer was the slowest.
+*   When a consumer detaches (its iterator returns or throws), it is no longer registered, and the writer is [=update a broadcast writer|updated=] at once: backpressure is recalculated based on the remaining consumers, which may promote pending writes and resolve drain waiters if the detached consumer was the slowest.
 
 *   If there are no consumers, the buffer is not trimmed: data remains in the buffer and is available to consumers that attach before it is discarded. Writes are accepted while the [=byte budget=] has capacity. Once it is exhausted, the [=backpressure policy=] applies as if a consumer had not read the buffered data: with `"strict"` and `"unbounded"`, writes wait until a consumer attaches and reads (under `"strict"`, a second waiting write is rejected); with `"drop-oldest"` and `"drop-newest"`, data is discarded. Late-joining consumers begin reading from the oldest entry still in the buffer at the time they call {{Broadcast/push()}}.
 
-*   The writer is [=push writer/drained=], for the purposes of {{Writer/end()}} and {{Writer/endSync()}}, when no registered consumer has unread data and no write is pending. Its [=close promise=] resolves when every consumer registered at the time has read past the end of the stream or detached. If there are no consumers, ending the writer completes immediately even if data is still buffered; consumers that attach later read that data and then the end of the stream.
+*   The writer is [=push writer/drained=], for the purposes of {{Writer/end()}} and {{Writer/endSync()}}, when no registered consumer has unread data and no write is pending. If there are no consumers and no write is in the [=push writer/pending writes queue=], ending the writer completes immediately even if data is still buffered; consumers that attach later read that data and then the end of the stream. Otherwise the writer enters the [=closing=] state, and its [=close promise=] resolves once no write is pending and every consumer that is registered while the writer is [=closing=], including consumers that attach after {{Writer/end()}} was called, has had the last batch returned from one of its reads, or has detached. This is checked each time a cursor advances or is detached, and the writer then becomes closed (see [=update a broadcast writer=]). A consumer whose cursor has reached the end of the shared buffer while the writer is [=closing=] and no write is pending reads the end of the stream at once, without waiting for the other consumers. As for {{Stream/push()}}, a consumer that reads the last batch and then stops does not cause it to reject.
+
+*   If the writer is failed with an error |e| (by {{Writer/fail()}}, without the broadcast being cancelled), each consumer first reads the entries still buffered at its cursor, and then every pull it makes rejects with |e|. Consumers that join later also read the entries still buffered and then reject with |e|. This is the same as for a [=shared source=] whose upstream source errors (see [[#share-backpressure]]).
 
 Note: Because a single slow consumer can stall all producers, callers should consider using `"drop-oldest"` or `"drop-newest"` policies when consumers may have widely varying consumption rates and the data is tolerant of loss.
+
+The shared buffer plays the role of the writer's [=push writer/slots buffer=]: a write that the writer accepts, directly or when [=promote pending writes|promoted=], appends an entry to the shared buffer, and the writer's [=push writer/buffered byte count=] is the sum of the byte sizes of the entries in the shared buffer.
+
+<div algorithm>
+To <dfn>read from a broadcast cursor</dfn> |cursor| of a [=broadcast channel=] whose writer is |writer|, run the following steps. They return a promise for an iterator result.
+
+<ol>
+<li>If there is an entry in the shared buffer at |cursor|:
+    <ol>
+    <li>Let |batch| be that entry's batch, and advance |cursor| past it. The implementation may instead take several or all of the entries from |cursor| on, in order, advance |cursor| past them, and concatenate them into a single batch.
+    <li>[=Update a broadcast writer|Update=] |writer|.
+    <li>Return [=a promise resolved with=] an iterator result whose value is |batch| and whose done is `false`.
+    </ol>
+<li>If |writer|'s [=push writer/state=] is "errored", return [=a promise rejected with=] |writer|'s [=push writer/stored error=].
+<li>If |writer|'s [=push writer/state=] is "closed", or is "[=closing=]" and its [=push writer/pending writes queue=] is empty, return [=a promise resolved with=] an iterator result whose value is `undefined` and whose done is `true`. No more data can reach |cursor|, even if other consumers still have unread data.
+<li>Otherwise, wait until an entry is written at |cursor| or |writer|'s [=push writer/state=] changes, then run these steps again and return their result.
+</ol>
+</div>
+
+<div algorithm>
+To <dfn>update a broadcast writer</dfn> |writer|, after a cursor of its [=broadcast channel=] has advanced or been detached:
+
+<ol>
+<li>If the broadcast has been cancelled, return.
+<li>If at least one consumer is registered, remove from the shared buffer every entry that the cursor of every registered consumer has moved past, and subtract their byte sizes from |writer|'s [=push writer/buffered byte count=].
+<li>[=Promote pending writes=] for |writer|.
+<li>If |writer|'s [=push writer/state=] is "open" and its [=push writer/budget=] [=push writer/has capacity=], [=notify drain waiters=] for |writer| with `true`.
+<li>If |writer|'s [=push writer/state=] is "[=closing=]" and |writer| is [=push writer/drained=] (as defined in [[#broadcast-backpressure]]), set |writer|'s [=push writer/state=] to "closed" and resolve its [=close promise=] with its [=push writer/total byte count=].
+</ol>
+</div>
 
 ### `Broadcast.push()` ### {#broadcast-push}
 
@@ -1617,11 +1651,15 @@ The <dfn method for="Broadcast">push(...args)</dfn> method creates a new consume
 <ol>
 <li>Let (|transforms|, |rawOptions|) be the result of [=parse variadic transform arguments=] from |args|.
 <li>Let |options| be the result of [=converted to an IDL value|converting=] |rawOptions| to a {{PullOptions}}.
+<li>Let |signal| be |options|["{{PullOptions/signal}}"] if present; otherwise `undefined`.
 <li>If the broadcast has been cancelled, return a new async iterable whose pulls reject with the broadcast's cancel reason if one was given, or otherwise return `{ done: true, value: undefined }`. The new consumer is not registered, reads no buffered data, and does not call any of |transforms|.
+<li>If |signal| is not `undefined` and is [=AbortSignal/aborted=], return a new async iterable whose iterator rejects every `next()` call with |signal|'s abort reason. The new consumer is not registered ({{Broadcast/consumerCount}} does not change), reads no buffered data, and does not call any of |transforms|.
 <li>Create a new cursor at the oldest entry still in the shared buffer (or at the current write position if the buffer is empty), so the new consumer first reads all data still buffered.
-<li>Let |pipelineController| be the result of [=creating a pipeline controller=] given |options|["{{PullOptions/signal}}"] if present, or `undefined` otherwise.
+<li>Let |pipelineController| be the result of [=creating a pipeline controller=] given |signal|.
 <li>Let |cursorIterable| be an async iterable that advances the cursor on each step, waiting for new data if needed.
-<li>Return the result of [=compose transform pipeline=] with |cursorIterable|, |transforms|, and |pipelineController|'s signal. On break/error, abort |pipelineController| and detach the cursor.
+<li>Let |composed| be the result of [=compose transform pipeline=] with |cursorIterable|, |transforms|, and |pipelineController|'s signal. On break/error, abort |pipelineController| and detach the cursor.
+<li>If |signal| is not `undefined`, [=AbortSignal/add=] the following abort steps to |signal|: detach the cursor, so that the consumer is no longer counted in {{Broadcast/consumerCount}} or for backpressure; then handle pulls from |composed| as {{Stream/pull()}} does when its signal aborts before the pipeline has finished: a pending pull rejects with |signal|'s abort reason after the transforms' iterators are closed, and every later pull rejects with that reason. These steps are removed from |signal| when the cursor is detached for any other reason.
+<li>Return |composed|.
 </ol>
 </div>
 
@@ -1632,17 +1670,26 @@ The <dfn method for="Broadcast">cancel(reason)</dfn> method cancels the [=broadc
 
 <ol>
 <li>If the broadcast is already cancelled, return.
-<li>Mark the broadcast as cancelled. If |reason| was given and is not `undefined`, store it as the broadcast's cancel reason. (A |reason| of `undefined` is treated as not given.)
-<li>If the broadcast's {{Writer}} is open or [=closing=], transition it to the closed state: reject all of its pending write promises with the broadcast's cancel reason if there is one, or otherwise with a {{TypeError}}, resolve its [=close promise=] (if any) with the [=push writer/total byte count=], and [=notify drain waiters=] with `false`. From then on the writer behaves as any closed writer: {{Writer/canWrite}} is `null`, {{Writer/write()}} and {{Writer/writev()}} reject with a {{TypeError}}, and {{Writer/writeSync()}} and {{Writer/writevSync()}} return `false`.
-<li>If the previous step transitioned the writer, [=stop a push writer|stop=] it with the broadcast's cancel reason if there is one, or otherwise with a new {{TypeError}} indicating that the broadcast was cancelled. A writer that had already closed or errored is not affected.
-<li>For each consumer: detach it. Its pending pull, or if none is pending its next pull, and every later pull, rejects with the broadcast's cancel reason if there is one, or otherwise returns `{ done: true, value: undefined }`.
-<li>Discard all data in the shared buffer.
+<li>Mark the broadcast as cancelled. If |reason| was given and is not `undefined`, store it as the broadcast's cancel reason. (A |reason| of `undefined` is treated as not given.) Once the broadcast is cancelled, no pending write is promoted into the shared buffer, even when detaching a consumer frees budget capacity.
+<li>Let |stopReason| be the broadcast's cancel reason if there is one, or otherwise a new {{TypeError}} indicating that the broadcast was cancelled.
+<li>Let |keepError| be `true` if no cancel reason was stored and the broadcast's {{Writer}} is errored (it was failed before this call), and `false` otherwise.
+<li>If |keepError| is `false`, for each consumer:
+    <ol>
+    <li>If there is a cancel reason, detach the consumer, and handle its pulls as its abort steps do when the signal passed to {{Broadcast/push()}} aborts (see [[#broadcast-push]]), with the cancel reason in place of the abort reason: [=AbortController/signal abort=] its pipeline controller with the cancel reason, call the `return()` method, if present, of each iterator returned by its stateful transforms that has not completed and of the iterator obtained from its cursor iterable, outermost first, without awaiting the promises they return, and then reject every pending pull with the cancel reason. If no pull is pending, its next pull rejects with the cancel reason. Every later pull rejects with the cancel reason.
+    <li>Otherwise, end the consumer as if its iterator's `return()` method had been called (see [[#broadcast-push]]): a pull that is pending resolves with `{ done: true, value: undefined }` at once, the transforms' iterators are closed, no transform receives the [=flush signal=], later pulls return `{ done: true, value: undefined }`, and the cursor is detached.
+    </ol>
+<li>If the broadcast's {{Writer}} is open or [=closing=], transition it to the closed state: reject all of its pending write promises with |stopReason|, reject its [=close promise=] (if any) with |stopReason|, [=notify drain waiters=] with `false`, and then [=stop a push writer|stop=] it with |stopReason|. The [=close promise=] of a [=closing=] writer rejects because data written to it is discarded or was not delivered to every consumer, so {{Writer/end()}} does not report it as delivered. From then on the writer behaves as a closed writer that has stopped: {{Writer/canWrite}} is `null`, {{Writer/write()}} and {{Writer/writev()}} reject with |stopReason|, and {{Writer/writeSync()}} and {{Writer/writevSync()}} return `false`. A writer that had already closed or errored is not affected.
+<li>If |keepError| is `false`, discard all data in the shared buffer.
 </ol>
 
-After {{Broadcast/cancel()}}, {{Broadcast/push()}} still returns a consumer, but that consumer is already finished: if a reason was given, its pulls reject with that reason; otherwise they return `{ done: true, value: undefined }`. It does not read any data left in the buffer. {{Broadcast/consumerCount}} is 0.
+If |keepError| is `true`, the consumers are not affected: as described in [[#broadcast-backpressure]], each still reads the entries buffered at its cursor and then rejects with the writer's [=push writer/stored error=], so a {{Broadcast/cancel()}} with no reason, including one made by `Symbol.dispose`, does not turn an error into a clean end of the stream.
+
+After {{Broadcast/cancel()}}, {{Broadcast/push()}} still returns a consumer, but that consumer is already finished: if a reason was given, its pulls reject with that reason; otherwise, if the writer was failed before the broadcast was cancelled, they reject with the writer's [=push writer/stored error=]; otherwise they return `{ done: true, value: undefined }`. It does not read any data left in the buffer. {{Broadcast/consumerCount}} is 0 once the consumers registered at the time of the call have detached.
 </div>
 
 Implementations should support `Symbol.dispose` by calling {{Broadcast/cancel()}} with no argument.
+
+Note: The order of `using` declarations for a broadcast's writer and its {{Broadcast}} matters, because declarations are disposed in reverse order. With `await using writer = …;` declared before `using broadcast = …;`, the broadcast is disposed first: the {{Broadcast/cancel()}} with no reason ends every consumer at once (data still buffered is discarded) and closes an open writer, whose `Symbol.asyncDispose` then finds it closed. With the declarations the other way round, the writer is disposed first, which fails an open writer with the [=default fail reason=]; the {{Broadcast/cancel()}} with no reason then keeps that error, so the consumers read their buffered entries and then reject with it.
 
 ### `Stream.broadcastFrom()` ### {#broadcastfrom-method}
 
@@ -1663,8 +1710,9 @@ The <dfn method for="Stream">broadcastFrom(input, options)</dfn> method creates 
 <li>Let |normalized| be the result of {{Stream/from()}} with |input|.
 <li>Start the following steps without waiting for them to finish:
     <ol>
-    <li>Asynchronously iterate |normalized|. For each |batch| yielded, if |writer|.{{Writer/writevSync()}} with |batch| returns `false`, await |writer|.{{Writer/writev()}} with |batch| and «[ "signal" → |signal| ]».
-    <li>When |normalized| is exhausted, if |writer|.{{Writer/endSync()}} returns −1, await |writer|.{{Writer/end()}} with «[ "signal" → |signal| ]».
+    <li>Let |writeOptions| be «[ "signal" → |signal| ]» if |signal| is not `undefined`, or an empty {{WriteOptions}} dictionary otherwise.
+    <li>Asynchronously iterate |normalized|. For each |batch| yielded, if |writer|.{{Writer/writevSync()}} with |batch| returns `false`, await |writer|.{{Writer/writev()}} with |batch| and |writeOptions|.
+    <li>When |normalized| is exhausted, if |writer|.{{Writer/endSync()}} returns −1, await |writer|.{{Writer/end()}} with |writeOptions|.
     <li>If |broadcast| is cancelled before these steps finish (including because |signal| aborted, which cancels |broadcast|), stop iterating |normalized|, which calls its iterator's `return()` method.
     <li>If iterating |normalized| or writing to |writer| fails with error |e|, and |broadcast| has not been cancelled, call |writer|.{{Writer/fail()}} with |e|.
     </ol>
@@ -1733,11 +1781,15 @@ The <dfn method for="Share">pull(...args)</dfn> method creates a new consumer.
 <ol>
 <li>Let (|transforms|, |rawOptions|) be the result of [=parse variadic transform arguments=] from |args|.
 <li>Let |options| be the result of [=converted to an IDL value|converting=] |rawOptions| to a {{PullOptions}}.
+<li>Let |signal| be |options|["{{PullOptions/signal}}"] if present; otherwise `undefined`.
 <li>If the share has been cancelled, return a new async iterable whose pulls reject with the share's cancel reason if there is one, or otherwise return `{ done: true, value: undefined }`. The new consumer is not registered.
+<li>If |signal| is not `undefined` and is [=AbortSignal/aborted=], return a new async iterable whose iterator rejects every `next()` call with |signal|'s abort reason. The new consumer is not registered ({{Share/consumerCount}} does not change), reads no buffered data, and does not call any of |transforms|.
 <li>Create a new cursor at the oldest entry still in the shared buffer (or at the end of the buffer if it is empty), so the new consumer first reads all data still buffered before any data pulled from upstream. If the source iterator has not been created yet, it is created when this consumer first calls `next()` and needs data from upstream.
-<li>Let |pipelineController| be the result of [=creating a pipeline controller=] given |options|["{{PullOptions/signal}}"] if present, or `undefined` otherwise.
+<li>Let |pipelineController| be the result of [=creating a pipeline controller=] given |signal|.
 <li>Let |cursorIterable| be an async iterable that checks the cursor position, reads from the buffer if available or pulls from the source iterator if not, and trims the buffer when all consumers have advanced.
-<li>Return the result of [=compose transform pipeline=] with |cursorIterable|, |transforms|, and |pipelineController|'s signal. On break/error, abort |pipelineController| and detach the cursor.
+<li>Let |composed| be the result of [=compose transform pipeline=] with |cursorIterable|, |transforms|, and |pipelineController|'s signal. On break/error, abort |pipelineController| and detach the cursor.
+<li>If |signal| is not `undefined`, [=AbortSignal/add=] the following abort steps to |signal|: detach the cursor, so that the consumer is no longer counted in {{Share/consumerCount}} or for backpressure; then handle pulls from |composed| as {{Stream/pull()}} does when its signal aborts before the pipeline has finished: a pending pull rejects with |signal|'s abort reason after the transforms' iterators are closed, and every later pull rejects with that reason. These steps are removed from |signal| when the cursor is detached for any other reason.
+<li>Return |composed|.
 </ol>
 </div>
 
@@ -1749,12 +1801,17 @@ The <dfn method for="Share">cancel(reason)</dfn> method cancels all consumers an
 <ol>
 <li>If the share is already cancelled, return.
 <li>Mark the share as cancelled. If |reason| was given and is not `undefined`, store it as the share's cancel reason.
-<li>For each registered consumer: detach it. Its pending pull, or if none is pending its next pull, and every later pull, rejects with the share's cancel reason if there is one, or otherwise returns `{ done: true, value: undefined }`.
-<li>Discard all data in the shared buffer.
+<li>Let |keepError| be `true` if no cancel reason was stored and the upstream source iterator has already errored (the share stored its error before this call), and `false` otherwise.
+<li>If |keepError| is `false`, for each registered consumer:
+    <ol>
+    <li>If there is a cancel reason, detach the consumer, and handle its pulls as its abort steps do when the signal passed to {{Share/pull()}} aborts (see [[#share-pull]]), with the cancel reason in place of the abort reason: [=AbortController/signal abort=] its pipeline controller with the cancel reason, call the `return()` method, if present, of each iterator returned by its stateful transforms that has not completed and of the iterator obtained from its cursor iterable, outermost first, without awaiting the promises they return, and then reject every pending pull with the cancel reason. If no pull is pending, its next pull rejects with the cancel reason. Every later pull rejects with the cancel reason.
+    <li>Otherwise, end the consumer as if its iterator's `return()` method had been called (see [[#share-pull]]), except that no upstream result is stored: a pull that is pending resolves with `{ done: true, value: undefined }` at once, the transforms' iterators are closed, no transform receives the [=flush signal=], later pulls return `{ done: true, value: undefined }`, and the cursor is detached.
+    </ol>
+<li>If |keepError| is `false`, discard all data in the shared buffer. Otherwise the consumers are not affected: each still reads the entries buffered at its cursor and then rejects with the stored error, as described in [[#share-backpressure]], so a {{Share/cancel()}} with no reason, including one made by `Symbol.dispose`, does not turn an error into a clean end of the stream.
 <li>If the source iterator has been created and has not completed, call its `return()` method, if present, without waiting for any pending upstream `next()` to settle. The result of that pending `next()`, and any error from `return()`, are ignored. The promise returned by `return()` is not awaited.
 </ol>
 
-After {{Share/cancel()}}, {{Share/consumerCount}} is 0, and {{Share/pull()}} returns a consumer that is already finished, as described in its algorithm. Implementations should support `Symbol.dispose` by calling {{Share/cancel()}} with no argument. {{SyncShare/cancel()}} performs the same steps synchronously.
+After {{Share/cancel()}}, {{Share/consumerCount}} is 0 once the consumers registered at the time of the call have detached, and {{Share/pull()}} returns a consumer that is already finished, as described in its algorithm. Implementations should support `Symbol.dispose` by calling {{Share/cancel()}} with no argument. {{SyncShare/cancel()}} performs the same steps synchronously; its consumers have no pipeline controller to abort.
 </div>
 
 ### `Stream.shareSync()` ### {#sharesync-method}
@@ -1780,6 +1837,18 @@ The <dfn method for="Stream">shareSync(source, options)</dfn> method creates a s
 </div>
 
 {{ShareSyncOptions/backpressure}} only accepts `"strict"` and `"drop-oldest"`; other {{BackpressurePolicy}} values, such as `"unbounded"` and `"drop-newest"`, are rejected with a {{TypeError}} when the options dictionary is converted. A synchronous `next()` cannot wait for budget, and the slowest consumer cannot advance while another consumer's `next()` is running, so neither policy has a workable meaning for a synchronous [=shared source=]: `"unbounded"` would have to wait, and `"drop-newest"` could only discard upstream data repeatedly or report an end of stream that did not happen. With `"strict"` and `"drop-oldest"`, a synchronous [=shared source=] behaves as described in [[#share-backpressure]].
+
+### `SyncShare.pull()` ### {#syncshare-pull}
+
+<div algorithm>
+The <dfn method for="SyncShare">pull(...args)</dfn> method creates a new consumer of a synchronous [=shared source=]. It performs the same steps as {{Share/pull()}}, with the following differences:
+
+*   There is no options dictionary and no signal. Each argument must be a [=transform argument=], and is appended to |transforms|; any other element causes a {{TypeError}}, as for {{Stream/pullSync()}}. The transforms are sync transforms.
+*   If the share has been cancelled, the returned iterable's iterator throws the share's cancel reason from every `next()` call if there is one, or otherwise, if the upstream source had thrown before the share was cancelled, the error the share stored, or otherwise returns `{ done: true, value: undefined }`. The new consumer is not registered, reads no buffered data, and does not call any of |transforms|.
+*   No pipeline controller is created. |cursorIterable| is a synchronous iterable: when no data is available at the cursor, it pulls the next batch synchronously from the iterator obtained from the share's upstream source (creating that iterator on first use). An exception thrown by the upstream iterator is stored by the share and rethrown as described in [[#share-backpressure]], and a pull that finds the [=byte budget=] exhausted under `"strict"` throws a {{RangeError}} and detaches the consumer.
+*   The returned iterable is the result of [=compose sync transform pipeline=] with |cursorIterable| and |transforms|. When its iterator's `return()` method is called, or iterating it throws, the cursor is detached.
+
+</div>
 
 
 Duplex channels {#duplex-section}
@@ -1863,13 +1932,13 @@ Multi-consumer protocols {#protocol-multi}
 
 <dl>
   <dt>`Symbol.for('Stream.broadcastProtocol')`</dt>
-  <dd>A method accepting an optional {{BroadcastOptions}} and returning a {{Broadcast}} object. Enables custom types to provide optimized broadcast implementations. Used by {{Stream/broadcastFrom()}}, which returns the method's result in place of creating a [=broadcast channel=].</dd>
+  <dd>A method called with the caller's options argument, unconverted (normally a {{BroadcastOptions}} dictionary or `undefined`), and returning a {{Broadcast}} object. Enables custom types to provide optimized broadcast implementations. Used by {{Stream/broadcastFrom()}}, which returns the method's result in place of creating a [=broadcast channel=].</dd>
 
   <dt>`Symbol.for('Stream.shareProtocol')`</dt>
-  <dd>A method accepting an optional {{ShareOptions}} and returning a {{Share}} object. Used by {{Stream/share()}}, which returns the method's result in place of creating a [=shared source=].</dd>
+  <dd>A method called with the caller's options argument, unconverted (normally a {{ShareOptions}} dictionary or `undefined`), and returning a {{Share}} object. Used by {{Stream/share()}}, which returns the method's result in place of creating a [=shared source=].</dd>
 
   <dt>`Symbol.for('Stream.shareSyncProtocol')`</dt>
-  <dd>A method accepting an optional {{ShareSyncOptions}} and returning a {{SyncShare}} object. Used by {{Stream/shareSync()}}, which returns the method's result in place of creating a synchronous [=shared source=].</dd>
+  <dd>A method called with the caller's options argument, unconverted (normally a {{ShareSyncOptions}} dictionary or `undefined`), and returning a {{SyncShare}} object. Used by {{Stream/shareSync()}}, which returns the method's result in place of creating a synchronous [=shared source=].</dd>
 </dl>
 
 Drainable protocol {#protocol-drainable}
