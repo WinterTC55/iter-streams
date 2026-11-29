@@ -338,11 +338,22 @@ dictionary BroadcastResult {
 };
 </pre>
 
+Structural interfaces {#idl-structural}
+---------------------------------------
+
+{{Writer}}, {{SyncWriter}}, {{Broadcast}}, {{Share}}, {{SyncShare}}, and {{DuplexChannel}} are <dfn export>structural interfaces</dfn>: any object that has the listed members can be used where one is expected, and objects created by this specification are not required to share a prototype or carry any internal slot. For this reason they are declared in Web IDL as `typedef object` rather than as `interface` types, and converting a value to one of these types performs no brand check.
+
+The members of each [=structural interface=] are listed in the following sections using Web IDL syntax. These listings are not Web IDL definitions and create no interface objects. For objects created by this specification, each listed operation converts its arguments, and each attribute converts its value, as if the member were declared on a Web IDL interface with the listed signature; in particular, a promise-returning operation reports a conversion failure by returning a rejected promise. Consumers of these types, such as {{Stream/pipeTo()}}, access the members with ordinary property access (\[[Get]]) and call them with the object as the `this` value.
+
 The Writer interface {#idl-writer}
 ----------------------------------
 
 <pre class="idl">
-interface Writer {
+typedef object Writer;
+</pre>
+
+<pre class="structural-idl">
+Writer {
   readonly attribute boolean? canWrite;
 
   Promise&lt;undefined> write((Uint8Array or USVString) chunk, optional WriteOptions options = {});
@@ -359,13 +370,17 @@ interface Writer {
 
 The {{Writer}} interface is the API for producing data. See [[#writer-section]] for full semantics.
 
-Note: {{Writer}} is an interface, not a concrete class. Any object implementing this interface can serve as a writer. Implementations should support both `Symbol.asyncDispose` and `Symbol.dispose` (calling {{Writer/fail()}} with no argument), enabling both `await using` and `using` syntax.
+Note: {{Writer}} is a [=structural interface=]. Any object implementing this interface can serve as a writer. Implementations should support both `Symbol.asyncDispose` and `Symbol.dispose` (calling {{Writer/fail()}} with no argument), enabling both `await using` and `using` syntax.
 
 The SyncWriter interface {#idl-syncwriter}
 ------------------------------------------
 
 <pre class="idl">
-interface SyncWriter {
+typedef object SyncWriter;
+</pre>
+
+<pre class="structural-idl">
+SyncWriter {
   readonly attribute boolean? canWrite;
 
   boolean writeSync((Uint8Array or USVString) chunk);
@@ -377,7 +392,9 @@ interface SyncWriter {
 
 The {{SyncWriter}} interface is a synchronous interface for producing data. {{Writer}} is a superset of {{SyncWriter}}: any object implementing {{Writer}} that also provides the `Sync`-suffixed methods satisfies {{SyncWriter}}. This means a single object can serve as both a {{Writer}} (for {{Stream/pipeTo()}}) and a {{SyncWriter}} (for {{Stream/pipeToSync()}}).
 
-Like {{Writer}}, {{SyncWriter}} is an interface, not a concrete class. Implementations should support `Symbol.dispose` (calling {{SyncWriter/fail()}} with no argument), enabling `using` syntax.
+Like {{Writer}}, {{SyncWriter}} is a [=structural interface=]. Implementations should support `Symbol.dispose` (calling {{SyncWriter/fail()}} with no argument), enabling `using` syntax.
+
+The <dfn attribute for="SyncWriter">canWrite</dfn>, <dfn method for="SyncWriter">writeSync(chunk)</dfn>, <dfn method for="SyncWriter">writevSync(chunks)</dfn>, <dfn method for="SyncWriter">endSync()</dfn>, and <dfn method for="SyncWriter">fail(reason)</dfn> members have the same meaning as the members of {{Writer}} with the same names, with the adaptations below.
 
 {{SyncWriter}} follows the same [=backpressure policies=] as {{Writer}} with adaptations for synchronous operation. {{SyncWriter}} never uses the pending writes queue; only the slots buffer and its [=byte budget=] are relevant.
 
@@ -390,7 +407,11 @@ The Broadcast interface {#idl-broadcast}
 ----------------------------------------
 
 <pre class="idl">
-interface Broadcast {
+typedef object Broadcast;
+</pre>
+
+<pre class="structural-idl">
+Broadcast {
   readonly attribute unsigned long consumerCount;
 
   ByteReadableStream push(any... args);
@@ -399,15 +420,19 @@ interface Broadcast {
 };
 </pre>
 
-The {{Broadcast}} interface is the consumer-facing side of a [=broadcast channel=]. The {{Broadcast/push()}} method accepts an optional sequence of transforms followed by an optional {{PullOptions}} dictionary, and returns a {{ByteReadableStream}}. See [[#broadcast-section]] for full semantics.
+The {{Broadcast}} interface is the consumer-facing side of a [=broadcast channel=]. Its <dfn attribute for="Broadcast">consumerCount</dfn> attribute returns the number of consumers currently registered with the broadcast. The {{Broadcast/push()}} method accepts an optional sequence of transforms followed by an optional {{PullOptions}} dictionary, and returns a {{ByteReadableStream}}. See [[#broadcast-section]] for full semantics.
 
-Note: {{Broadcast}} is an interface, not a concrete class. Any object conforming to this interface can serve as a broadcast. Implementations should support `Symbol.dispose`, calling {{Broadcast/cancel()}} with no argument, enabling `using` declarations.
+Note: {{Broadcast}} is a [=structural interface=]. Any object conforming to this interface can serve as a broadcast. Implementations should support `Symbol.dispose`, calling {{Broadcast/cancel()}} with no argument, enabling `using` declarations.
 
 The Share interface {#idl-share}
 --------------------------------
 
 <pre class="idl">
-interface Share {
+typedef object Share;
+</pre>
+
+<pre class="structural-idl">
+Share {
   readonly attribute unsigned long consumerCount;
 
   ByteReadableStream pull(any... args);
@@ -416,15 +441,19 @@ interface Share {
 };
 </pre>
 
-The {{Share}} interface is the consumer-facing side of a [=shared source=]. The {{Share/pull()}} method accepts an optional sequence of transforms followed by an optional {{PullOptions}} dictionary, and returns an object conforming to `AsyncIterable<Uint8Array[]>`. See [[#share-section]] for full semantics.
+The {{Share}} interface is the consumer-facing side of a [=shared source=]. Its <dfn attribute for="Share">consumerCount</dfn> attribute returns the number of consumers currently registered with the share. The {{Share/pull()}} method accepts an optional sequence of transforms followed by an optional {{PullOptions}} dictionary, and returns an object conforming to `AsyncIterable<Uint8Array[]>`. See [[#share-section]] for full semantics.
 
-Note: {{Share}} is an interface, not a concrete class. Any object conforming to this interface can serve as a share. Implementations should support `Symbol.dispose`, calling {{Share/cancel()}} with no argument.
+Note: {{Share}} is a [=structural interface=]. Any object conforming to this interface can serve as a share. Implementations should support `Symbol.dispose`, calling {{Share/cancel()}} with no argument.
 
 The SyncShare interface {#idl-syncshare}
 ----------------------------------------
 
 <pre class="idl">
-interface SyncShare {
+typedef object SyncShare;
+</pre>
+
+<pre class="structural-idl">
+SyncShare {
   readonly attribute unsigned long consumerCount;
 
   SyncByteReadableStream pull(any... args);
@@ -433,15 +462,19 @@ interface SyncShare {
 };
 </pre>
 
-The {{SyncShare}} interface is the synchronous counterpart of {{Share}}. {{SyncShare/pull()}} accepts an optional sequence of sync transforms and returns an object conforming to `Iterable<Uint8Array[]>`.
+The {{SyncShare}} interface is the synchronous counterpart of {{Share}}. Its <dfn attribute for="SyncShare">consumerCount</dfn> attribute returns the number of consumers currently registered with the share. Its <dfn method for="SyncShare">pull(...args)</dfn> method accepts an optional sequence of sync transforms and returns an object conforming to `Iterable<Uint8Array[]>`. Its <dfn method for="SyncShare">cancel(reason)</dfn> method behaves as {{Share/cancel()}} does. See [[#sharesync-method]].
 
-Note: Like {{Share}}, {{SyncShare}} is an interface, not a concrete class. Implementations should support `Symbol.dispose`, calling {{SyncShare/cancel()}} with no argument.
+Note: Like {{Share}}, {{SyncShare}} is a [=structural interface=]. Implementations should support `Symbol.dispose`, calling {{SyncShare/cancel()}} with no argument.
 
 The DuplexChannel interface {#idl-duplexchannel}
 -------------------------------------------------
 
 <pre class="idl">
-interface DuplexChannel {
+typedef object DuplexChannel;
+</pre>
+
+<pre class="structural-idl">
+DuplexChannel {
   readonly attribute Writer writer;
   readonly attribute ByteReadableStream readable;
 
@@ -449,9 +482,9 @@ interface DuplexChannel {
 };
 </pre>
 
-The {{DuplexChannel}} interface represents one end of a bidirectional communication channel. The {{DuplexChannel/readable}} attribute is an object conforming to `AsyncIterable<Uint8Array[]>`.
+The {{DuplexChannel}} interface represents one end of a bidirectional communication channel. Its <dfn attribute for="DuplexChannel">writer</dfn> attribute is the {{Writer}} whose data is delivered to the other end, its <dfn attribute for="DuplexChannel">readable</dfn> attribute is an object conforming to `AsyncIterable<Uint8Array[]>` that yields the data written at the other end, and its <dfn method for="DuplexChannel">close()</dfn> method closes this end, as described in [[#duplex-method]].
 
-Note: {{DuplexChannel}} is an interface, not a concrete class. Runtimes and applications may provide their own implementations (e.g., wrapping native sockets or WebSockets) as long as they conform to this interface. {{DuplexChannel}} implements `Symbol.asyncDispose`, enabling `await using` syntax for automatic cleanup.
+Note: {{DuplexChannel}} is a [=structural interface=]. Runtimes and applications may provide their own implementations (e.g., wrapping native sockets or WebSockets) as long as they conform to this interface. Implementations should support `Symbol.asyncDispose` by calling {{DuplexChannel/close()}} and returning its result, enabling `await using` syntax for automatic cleanup.
 
 The Stream namespace {#idl-namespace}
 -------------------------------------
@@ -490,7 +523,7 @@ namespace Stream {
   StatelessTransformFn tap(any callback);
   SyncStatelessTransformFn tapSync(any callback);
   ByteReadableStream merge(any... args);
-  Promise&lt;boolean>? ondrain(any drainable);
+  any ondrain(any drainable);
 
   /* Multi-consumer */
   BroadcastResult broadcast(optional BroadcastOptions options = {});
@@ -510,7 +543,7 @@ Note: Many methods in the {{Stream}} namespace accept variadic arguments where t
 
 <p>Parameters typed as `any source` or `any input` accept any object that {{Stream/from()}} can normalize (iterables, strings, ArrayBuffers, or objects implementing the `toStreamable` protocol), which is not expressible as a single Web IDL type. Similarly, variadic `any... args` parameters accept a mix of transforms and options dictionaries whose parsing is described in prose.</p>
 
-<p>Return types use named types where possible: {{ByteReadableStream}} and {{SyncByteReadableStream}} for stream-returning methods, {{PushStreamResult}} and {{BroadcastResult}} for factory methods, and concrete interface types like {{Share}}, {{SyncShare}}, and {{DuplexChannel}} elsewhere. These named types are defined as `typedef object` because the ECMAScript iteration protocols are structural, and Web IDL cannot express parameterized iterable types as values. In all cases, the prose algorithm for each method defines the actual types accepted and returned.</p>
+<p>Return types use named types where possible: {{ByteReadableStream}} and {{SyncByteReadableStream}} for stream-returning methods, {{PushStreamResult}} and {{BroadcastResult}} for factory methods, and [=structural interface=] types like {{Share}}, {{SyncShare}}, and {{DuplexChannel}} elsewhere. These named types are defined as `typedef object` because the ECMAScript iteration protocols are structural, and Web IDL cannot express parameterized iterable types as values. In all cases, the prose algorithm for each method defines the actual types accepted and returned.</p>
 </div>
 
 
@@ -1086,6 +1119,8 @@ The <dfn method for="Stream">ondrain(drainable)</dfn> method waits for a {{Write
 <li>Return |result|, which is: `null` if drain is not applicable; a promise resolving to `true` when the buffered bytes fall below the [=byte budget=]; a promise resolving to `false` if the writer closes while waiting; or a promise that rejects if the writer errors.
 </ol>
 </div>
+
+Note: The return type of {{Stream/ondrain()}} is `any` because Web IDL does not allow a nullable promise type. The value returned by the protocol method is returned unchanged; it is not converted to a promise.
 
 Note: `await null` evaluates to `null`, which is falsy. The pattern `const canWrite = await Stream.ondrain(writer); if (!canWrite) return;` works correctly even when the protocol is not supported.
 
