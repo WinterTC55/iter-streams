@@ -1037,15 +1037,15 @@ Pull pipelines {#pull-section}
 The <dfn method for="Stream">pull(source, ...args)</dfn> method creates a [=pull pipeline=], a lazy transform chain.
 
 <ol>
-<li>Let (|transforms|, |rawOptions|) be the result of [=parse variadic transform arguments=] from the remaining |args|.
+<li>Let (|transforms|, |rawOptions|) be the result of [=parse variadic transform arguments=] from |args|.
 <li>Let |options| be the result of [=converted to an IDL value|converting=] |rawOptions| to a {{PullOptions}}.
 <li>Let |signal| be |options|["{{PullOptions/signal}}"] if present; otherwise `undefined`.
 <li>If |signal| is not `undefined` and [=AbortSignal/aborted=], return an async iterable whose iterator rejects every `next()` call with |signal|'s abort reason. |source| is not normalized, and no iterator is obtained from it.
 <li>Let |normalized| be the result of calling {{Stream/from()}} with |source|.
 <li>Let |pipelineController| be the result of [=creating a pipeline controller=] given |signal|.
 <li>Let |composed| be the result of [=compose transform pipeline=] with |normalized|, |transforms|, and |pipelineController|'s signal.
-<li>If |signal| aborts before a pull from |composed| settles, reject that pull with |signal|'s abort reason. Future pulls must also reject with that reason.
-<li>If |signal| aborts while a pull from |composed| is waiting for an upstream iterator's `next()` result, first call the `return()` method, if present, of the iterator obtained from |normalized| and of each iterator returned by a stateful transform that has not completed, outermost first, and then reject the pending pull with the abort reason. Rejecting the pull does not wait for the promises returned by `return()` to settle, and does not require canceling the promise returned by the upstream `next()` call.
+<li>If |signal| aborts before the pipeline has finished, that is, before |composed| has reported done, a pull from it has rejected, or the consumer has called `return()`, then a pull from |composed| that is pending at that time rejects as described in the next step, and every later pull rejects with |signal|'s abort reason. If |signal| aborts after the pipeline has finished, the abort has no effect on later pulls, which return `{ done: true, value: undefined }`.
+<li>If |signal| aborts while a pull from |composed| is pending, whether it is waiting for an upstream iterator's `next()` result, for a promise returned by a stateless transform, or for any other step, first call the `return()` method, if present, of the iterator obtained from |normalized| and of each iterator returned by a stateful transform that has not completed, outermost first, and then reject the pending pull with the abort reason. Rejecting the pull does not wait for the promises returned by `return()` to settle, and does not require canceling the promise that the pull was waiting for.
 <li>If |signal| aborts while no pull from |composed| is pending, those iterators, if they have been created and have not already completed, must be closed by calling their `return()` methods (if present) no later than when the next pull from |composed| is made. The implementation may call `return()` as soon as the signal aborts. If `return()` has not yet been called when the next pull is made, it is called first, and then that pull is rejected with the abort reason, as in the previous step. In either case, `return()` is called on each iterator at most once.
 <li>If the consumer calls `return()` on |composed|'s iterator, [=AbortController/signal abort=] |pipelineController|, then close those iterators (if they have not been closed already) by calling their `return()` methods, outermost first. Later pulls return `{ done: true, value: undefined }`.
 <li>If a pull from |composed| rejects with an error |e| other than an abort of |signal|, [=AbortController/signal abort=] |pipelineController| with |e|. Later pulls return `{ done: true, value: undefined }`.
@@ -1064,9 +1064,9 @@ Note: An async generator that is suspended at an `await` does not run its `final
 The <dfn method for="Stream">pullSync(source, ...args)</dfn> method creates a synchronous [=pull pipeline=].
 
 <ol>
-<li>Let |normalized| be the result of calling {{Stream/fromSync()}} with |source|.
 <li>Let |transforms| be an empty list.
-<li>For each |arg| in the remaining |args|: if |arg| is a [=transform argument=], append it to |transforms|; otherwise throw a {{TypeError}}.
+<li>For each |arg| in |args|: if |arg| is a [=transform argument=], append it to |transforms|; otherwise throw a {{TypeError}}.
+<li>Let |normalized| be the result of calling {{Stream/fromSync()}} with |source|.
 <li>Let |composed| be the result of [=compose sync transform pipeline=] with |normalized| and |transforms|.
 <li>Return |composed|.
 </ol>
@@ -1091,7 +1091,7 @@ To determine whether an argument is a <dfn>transform argument</dfn>: if it is a 
 The `"transform"` property of a stateful transform is read once, when the arguments are parsed, and the function read then is the one that is called. A stateless transform function is called with `undefined` as the `this` value. A stateful transform's `"transform"` function is called with the transform object as the `this` value.
 </div>
 
-Stateless transform return values are flexible. A stateless transform may return: `null` (no output), `Uint8Array[]` (a batch), a single {{Uint8Array}}, a {{USVString}} (UTF-8 encoded), an iterable or async iterable (flattened), or a promise (awaited, async only). A stateful transform's `"transform"` function must return an async iterable or an iterable (in a sync pipeline, an iterable); its return value is not awaited, and any other value causes a {{TypeError}} when the pipeline is first pulled. Each value that iterable yields is [=normalize transform output|normalized=] in the same way as a stateless transform's return value, and values that normalize to `null` are skipped.
+Stateless transform return values are flexible. A stateless transform may return: `null` (no output), `Uint8Array[]` (a batch), a single {{Uint8Array}}, a [=string value=] (UTF-8 encoded), an iterable or async iterable (flattened), or a promise (awaited, async only). A stateful transform's `"transform"` function must return an async iterable or an iterable (in a sync pipeline, an iterable); its return value is not awaited, and any other value causes a {{TypeError}} when the pipeline is first pulled. Each value that iterable yields is [=normalize transform output|normalized=] in the same way as a stateless transform's return value, and values that normalize to `null` are skipped.
 
 Each transform receives its own {{TransformCallbackOptions}} object, created when the pipeline is composed, and the same object is passed on every call to that transform. All of the objects created for one pipeline have the same signal.
 
@@ -1205,49 +1205,56 @@ Pipe operations {#pipe-section}
 The <dfn method for="Stream">pipeTo(source, ...args)</dfn> method asynchronously consumes |source| and writes to a {{Writer}} destination, with optional transforms. Returns a promise resolving to the total bytes written.
 
 <ol>
-<li>Let (|transforms|, |writer|, |rawOptions|) be the result of [=parse pipeTo arguments=] from the remaining |args| with |requiredMethod| set to `"write"`.
+<li>Let (|transforms|, |writer|, |rawOptions|) be the result of [=parse pipeTo arguments=] from |args| with |requiredMethod| set to `"write"`.
 <li>Let |options| be the result of [=converted to an IDL value|converting=] |rawOptions| to a {{PipeToOptions}}.
 <li>Let |signal| be |options|["{{PipeToOptions/signal}}"] if present; otherwise `undefined`.
 <li>Let |preventClose| be |options|["{{PipeToOptions/preventClose}}"] and |preventFail| be |options|["{{PipeToOptions/preventFail}}"].
 <li>Let |pipeline| be the result of {{Stream/pull()}} with |source|, the extracted |transforms|, and a {{PullOptions}} whose signal is |signal| if present.
 <li>Let |iterator| be the result of getting an async iterator from |pipeline|.
 <li>Let |totalBytes| be 0.
-<li>Repeat, until |iterator| reports that it is done:
+<li>Repeat:
     <ol>
-    <li>Let |batch| be the value of the result of awaiting |iterator|.`next()`.
+    <li>Let |result| be the result of awaiting |iterator|.`next()`.
+    <li>If |result| is done, exit this loop.
+    <li>Let |batch| be |result|'s value.
     <li>For each |chunk| in |batch|, add |chunk|'s byte length to |totalBytes|.
     <li>[=Write a batch to a writer|Write=] |batch| to |writer| with |signal|.
     </ol>
 <li>If |preventClose| is `false` and |writer| has an `end` method:
     <ol>
     <li>If |writer| has an `endSync` method and calling it returns a number greater than or equal to 0, the writer is closed; continue with the next step.
-    <li>Otherwise, await the result of calling |writer|.{{Writer/end()}} with «[ "signal" → |signal| ]».
+    <li>Otherwise, await the result of calling |writer|.{{Writer/end()}} with «[ "signal" → |signal| ]» if |signal| is not `undefined`, or with an empty {{WriteOptions}} dictionary otherwise.
     </ol>
 <li>Return |totalBytes|.
 </ol>
 
-If any of the steps after the arguments are parsed throws or rejects with an error |e|, including an error from iterating |pipeline|, from a write, or from closing |writer|:
+If any of the steps after |iterator| is obtained throws or rejects with an error |e|, including an error from iterating |pipeline|, from a write, or from closing |writer|:
 
 <ol>
-<li>If |e| did not come from iterating |pipeline|, close |iterator| by calling its `return()` method and awaiting the result. An error from `return()` is ignored.
-<li>If |preventFail| is `false` and |writer| has a `fail` method, call |writer|.{{Writer/fail()}} with |e|. If this throws, the exception is ignored.
+<li>If |e| did not come from iterating |pipeline| and |iterator| has not reported that it is done, close |iterator| by calling its `return()` method and awaiting the result. An error from `return()` is ignored.
+<li>If |preventFail| is `false`, |writer| has a `fail` method, and either |writer| [=is closed for writing|is not closed for writing=] or the error occurred while awaiting the {{Writer/end()}} call made by these steps, call |writer|.{{Writer/fail()}} with |e|. If determining whether |writer| is closed for writing throws, or calling {{Writer/fail()}} throws, the exception is ignored, and in the first case |writer| is not failed.
 <li>Reject the promise returned by {{Stream/pipeTo()}} with |e|.
 </ol>
+
+Only a writer that is still open is failed, or one that this {{Stream/pipeTo()}} call itself began to close: if the pipe fails while awaiting its own {{Writer/end()}}, for example because |signal| aborted, the writer is failed, as the pipe started that drain. A writer that is [=closing=] for another reason, for example because another producer called {{Writer/end()}}, or that is closed or errored, is left as it is, so piping into it does not interrupt its drain; {{Stream/pipeTo()}} rejects with |e| (for a [=closing=] or closed writer, the {{TypeError}} from {{Writer/write()}}).
+
+An error thrown before |iterator| is obtained, for example while parsing the arguments, converting the options, or converting |source| with {{Stream/from()}}, rejects the returned promise without running these steps, so |writer| is not failed.
 </div>
 
 <div algorithm>
 To <dfn>write a batch to a writer</dfn> |writer| given a batch |batch| and a signal |signal| (an {{AbortSignal}} or `undefined`):
 
 <ol>
+<li>Let |writeOptions| be «[ "signal" → |signal| ]» if |signal| is not `undefined`, or an empty {{WriteOptions}} dictionary otherwise.
 <li>If |batch| contains more than one chunk and |writer| has a `writev` method:
     <ol>
     <li>If |writer| has a `writevSync` method and calling it with |batch| returns `true`, return.
-    <li>Await the result of calling |writer|.{{Writer/writev()}} with |batch| and «[ "signal" → |signal| ]».
+    <li>Await the result of calling |writer|.{{Writer/writev()}} with |batch| and |writeOptions|.
     </ol>
 <li>Otherwise, for each |chunk| in |batch|, in order:
     <ol>
     <li>If |writer| has a `writeSync` method and calling it with |chunk| returns `true`, continue with the next chunk.
-    <li>Await the result of calling |writer|.{{Writer/write()}} with |chunk| and «[ "signal" → |signal| ]».
+    <li>Await the result of calling |writer|.{{Writer/write()}} with |chunk| and |writeOptions|.
     </ol>
 </ol>
 
@@ -1263,20 +1270,23 @@ An implementation may pass the same {{WriteOptions}} object to every call it mak
 The <dfn method for="Stream">pipeToSync(source, ...args)</dfn> method is the synchronous counterpart of {{Stream/pipeTo()}}.
 
 <ol>
-<li>Let |normalized| be the result of calling {{Stream/fromSync()}} with |source|.
-<li>Let (|transforms|, |writer|, |rawOptions|) be the result of [=parse pipeTo arguments=] from the remaining |args| with |requiredMethod| set to `"writeSync"`.
+<li>Let (|transforms|, |writer|, |rawOptions|) be the result of [=parse pipeTo arguments=] from |args| with |requiredMethod| set to `"writeSync"`.
 <li>Let |options| be the result of [=converted to an IDL value|converting=] |rawOptions| to a {{PipeToSyncOptions}}.
 <li>Let |preventClose| be |options|["{{PipeToSyncOptions/preventClose}}"], |preventFail| be |options|["{{PipeToSyncOptions/preventFail}}"], and |failOnIncompleteClose| be |options|["{{PipeToSyncOptions/failOnIncompleteClose}}"].
+<li>Let |normalized| be the result of calling {{Stream/fromSync()}} with |source|.
 <li>Let |pipeline| be the result of [=compose sync transform pipeline=] with |normalized| and the extracted |transforms|.
 <li>Let |iterator| be the result of getting an iterator from |pipeline|.
 <li>Let |totalBytes| be 0.
-<li>Repeat, until |iterator| reports that it is done:
+<li>Repeat:
     <ol>
-    <li>Let |batch| be the value of the result of calling |iterator|.`next()`.
+    <li>Let |result| be the result of calling |iterator|.`next()`.
+    <li>If |result| is done, exit this loop.
+    <li>Let |batch| be |result|'s value.
     <li>For each |chunk| in |batch|, add |chunk|'s byte length to |totalBytes|.
     <li>If |batch| contains more than one chunk and |writer| has a `writevSync` method, call |writer|.{{SyncWriter/writevSync()}} with |batch|; otherwise call |writer|.{{SyncWriter/writeSync()}} with each chunk in turn. If a call returns `false`:
         <ol>
         <li>[=Throw the stop reason=] of |writer|, if it has one.
+        <li>If |writer| [=is closed for writing=], throw a {{TypeError}} indicating that the destination is closed.
         <li>Throw a {{RangeError}} indicating the destination's [=byte budget=] is exhausted.
         </ol>
     </ol>
@@ -1294,29 +1304,35 @@ The <dfn method for="Stream">pipeToSync(source, ...args)</dfn> method is the syn
 <li>Return |totalBytes|.
 </ol>
 
-If any of the steps after |pipeline| is created throws an error |e|, including an error from iterating |pipeline|, a {{RangeError}} from a refused write, or an error thrown by {{SyncWriter/endSync()}}:
+If any of the steps after |iterator| is obtained throws an error |e|, including an error from iterating |pipeline|, an error from a refused write, or an error thrown by {{SyncWriter/endSync()}}:
 
 <ol>
-<li>If |e| did not come from iterating |pipeline|, close |iterator| by calling its `return()` method. An error from `return()` is ignored.
-<li>If |preventFail| is `false` and |writer| has a `fail` method, call |writer|.{{SyncWriter/fail()}} with |e|. If this throws, the exception is ignored.
+<li>If |e| did not come from iterating |pipeline| and |iterator| has not reported that it is done, close |iterator| by calling its `return()` method. An error from `return()` is ignored.
+<li>If |preventFail| is `false`, |writer| has a `fail` method, and |writer| [=is closed for writing|is not closed for writing=], call |writer|.{{SyncWriter/fail()}} with |e|. If determining whether |writer| is closed for writing throws, or calling {{SyncWriter/fail()}} throws, the exception is ignored, and in the first case |writer| is not failed.
 <li>Throw |e|.
 </ol>
+
+As for {{Stream/pipeTo()}}, only a writer that is still open is failed by these steps: a writer that is [=closing=], closed, or errored is left as it is, and {{Stream/pipeToSync()}} throws |e| (for a [=closing=] or closed writer that has not stopped, the {{TypeError}} indicating that the destination is closed).
+
+An error thrown before |iterator| is obtained, for example while parsing the arguments, converting the options, or converting |source| with {{Stream/fromSync()}}, propagates without running these steps, so |writer| is not failed. The {{PipeToSyncOptions/failOnIncompleteClose}} step is separate from these error steps: it is an explicit request to fail a writer that could not close synchronously, so it applies even though {{SyncWriter/endSync()}} may have left that writer [=closing=].
 </div>
 
-<div algorithm>
+<div algorithm="throw the stop reason">
 To <dfn>throw the stop reason</dfn> of a writer |writer|:
 
 <ol>
 <li>Let |signal| be the result of getting the `signal` property of |writer|. Rethrow any exception.
 <li>If |signal| is an {{AbortSignal}} and is [=AbortSignal/aborted=], throw |signal|'s [=AbortSignal/abort reason=].
 </ol>
+
+A writer |writer| <dfn>is closed for writing</dfn> if the result of getting the `canWrite` property of |writer| is `null` (for a {{Writer}} or {{SyncWriter}}, the writer is [=closing=], closed, or errored). Any exception from getting the property is rethrown.
 </div>
 
-When a write is refused, or {{SyncWriter/endSync()}} returns −1, because the writer has stopped (for example, it was failed, or its consumer stopped reading), {{Stream/pipeToSync()}} throws the reason the writer stopped, as exposed by {{SyncWriter/signal}}, rather than a {{RangeError}} or {{TypeError}} that would wrongly suggest a full buffer or an incomplete close. {{SyncWriter/signal}} is read only in these cases, so a writer that creates it lazily does not create it for a pipe that succeeds. A writer without {{SyncWriter/signal}} gets the {{RangeError}} or {{TypeError}}.
+When a write is refused, or {{SyncWriter/endSync()}} returns −1, because the writer has stopped (for example, it was failed, or its consumer stopped reading), {{Stream/pipeToSync()}} throws the reason the writer stopped, as exposed by {{SyncWriter/signal}}, rather than a {{RangeError}} or {{TypeError}} that would wrongly suggest a full buffer or an incomplete close. {{SyncWriter/signal}} is read only in these cases, so a writer that creates it lazily does not create it for a pipe that succeeds. Otherwise, if the writer's {{SyncWriter/canWrite}} is `null`, because it is closed or [=closing=], {{Stream/pipeToSync()}} throws a {{TypeError}} saying that the destination is closed. A writer that has neither stopped nor closed, or that has no {{SyncWriter/signal}} or {{SyncWriter/canWrite}}, gets the {{RangeError}} or {{TypeError}}.
 
 A `false` return from {{SyncWriter/writeSync()}} or {{SyncWriter/writevSync()}} means the writer did not accept the data. Because {{Stream/pipeToSync()}} has no asynchronous fallback, it throws in that case, so it never returns a byte count that includes data the writer refused.
 
-If {{SyncWriter/endSync()}} returns −1, all of the data has been accepted by the writer, but the writer is still open. By default {{Stream/pipeToSync()}} throws without failing the writer, so the caller may still close it by other means, for example with `await writer.end()`. For writers that cannot be closed any other way, setting {{PipeToSyncOptions/failOnIncompleteClose}} to `true` fails the writer with the thrown error instead. {{PipeToSyncOptions/preventFail}} takes precedence: when it is `true`, the writer is never failed.
+If {{SyncWriter/endSync()}} returns −1 and the writer has not stopped, all of the data has been accepted by the writer, but the writer could not close synchronously: it may still be open, or it may be [=closing=] because data is still waiting to be read. Whether the writer is closed is not checked after {{SyncWriter/endSync()}}, because a call to {{SyncWriter/endSync()}} that returns −1 may itself leave the writer [=closing=]. By default {{Stream/pipeToSync()}} throws without failing the writer, so the caller may still close it by other means, for example with `await writer.end()`. For writers that cannot be closed any other way, setting {{PipeToSyncOptions/failOnIncompleteClose}} to `true` fails the writer with the thrown error instead. {{PipeToSyncOptions/preventFail}} takes precedence: when it is `true`, the writer is never failed.
 
 If {{PipeToSyncOptions/preventClose}} is `false` but the writer has no `endSync` method, {{Stream/pipeToSync()}} does not close the writer and returns normally; closing it is the caller's responsibility.
 
@@ -1326,7 +1342,7 @@ Consumers {#consumers}
 
 Consumer functions are terminal operations that read a stream to completion. All of them except {{Stream/dump()}} collect the stream into memory; {{Stream/dump()}} reads the stream and discards it, retaining nothing beyond the current batch. All consumers accept any input that {{Stream/from()}} (or, for the sync consumers, {{Stream/fromSync()}}) can normalize. The optional `limit` parameter bounds the number of bytes a consumer will read; exceeding it throws a {{RangeError}}. For the collecting consumers this protects against unbounded memory growth, and for {{Stream/dump()}} against unbounded work.
 
-A consumer that stops reading for any reason other than the source completing, such as an error from the source, an abort via the signal, or exceeding the limit, closes the source's iterator as by AsyncIteratorClose (or IteratorClose for the sync consumers), so the source is released. No consumer reports a partial read as success.
+A consumer that stops reading before the source completes closes the source's iterator, so the source is released. When the limit is exceeded, the iterator is closed as by AsyncIteratorClose (or IteratorClose for the sync consumers), which awaits the promise its `return()` method returns. When the signal aborts, the iterator's `return()` method is called without awaiting the promise it returns, as for {{Stream/pull()}}. An error from the source itself is propagated; the iterator that reported it is not closed again. No consumer reports a partial read as success.
 
 <div algorithm>
 To <dfn>read a source to completion</dfn> given |source|, a |mode| that is "async" or "sync", an options dictionary |options|, and a boolean |retain|, run the following steps. They return a list of {{Uint8Array}} chunks (empty if |retain| is `false`), each with the byte length it had when it was read. In "async" mode the steps return a promise for that list, and every exception they throw is reported by rejecting that promise.
@@ -1340,12 +1356,12 @@ To <dfn>read a source to completion</dfn> given |source|, a |mode| that is "asyn
 <li>Let |chunks| be an empty list and |totalBytes| be 0.
 <li>Repeat:
     <ol>
-    <li>If |signal| is not `undefined` and is [=AbortSignal/aborted=], close |iterator| and throw |signal|'s abort reason.
+    <li>If |signal| is not `undefined` and is [=AbortSignal/aborted=], call |iterator|'s `return()` method (if present, and without awaiting the promise it returns) and throw |signal|'s abort reason.
     <li>Let |result| be the result of calling |iterator|.`next()`, awaiting it in "async" mode. If |signal| aborts while awaiting, then, without waiting for the pending `next()` result, call |iterator|'s `return()` method (if present, and without awaiting the promise it returns) and throw |signal|'s abort reason. The pending result is ignored when it settles.
     <li>If |result| is done, exit this loop.
     <li>For each |chunk| in |result|'s value:
         <ol>
-        <li>If |limit| is not `undefined`, add |chunk|'s byte length to |totalBytes|. If |totalBytes| exceeds |limit|, close |iterator| and throw a {{RangeError}}.
+        <li>If |limit| is not `undefined`, add |chunk|'s byte length to |totalBytes|. If |totalBytes| exceeds |limit|, close |iterator| as by AsyncIteratorClose (IteratorClose in "sync" mode), awaiting the promise its `return()` method returns in "async" mode, and throw a {{RangeError}}.
         <li>If |retain| is `true`, append |chunk| and its current byte length to |chunks|.
         </ol>
     </ol>
@@ -1391,17 +1407,17 @@ The <dfn method for="Stream">text(source, options)</dfn> method collects all byt
 <ol>
 <li>Let |label| be |options|["{{TextConsumeOptions/encoding}}"].
 <li>Let |encoding| be the result of [=getting an encoding=] from |label|. If |encoding| is failure or <a spec=encoding>replacement</a>, or is not an encoding the implementation supports for this method, throw a {{RangeError}}. Conforming implementations must support at least UTF-8.
-<li>Let |bytes| be the result of {{Stream/bytes()}} with |source| and a {{ConsumeOptions}} containing |options|["{{ConsumeOptions/signal}}"] and |options|["{{ConsumeOptions/limit}}"], if present.
+<li>Let |bytes| be the result of awaiting {{Stream/bytes()}} with |source| and a {{ConsumeOptions}} containing |options|["{{ConsumeOptions/signal}}"] and |options|["{{ConsumeOptions/limit}}"], if present.
 <li>Let |decoder| be a new {{TextDecoder}} with |encoding| and `fatal` set to `true`. Its `ignoreBOM` option is `false`, so a leading byte order mark for |encoding| is removed from the result.
 <li>Return the result of calling |decoder|.`decode`(|bytes|).
 </ol>
 </div>
 
-Note: The `fatal: true` default means invalid byte sequences throw a {{TypeError}} rather than being silently replaced.
+Note: Because the decoder is created with `fatal` set to `true`, invalid byte sequences throw a {{TypeError}} rather than being silently replaced.
 
 Note: The encoding is validated before the source is read, so an unsupported encoding fails without consuming any data, even when the source never ends.
 
-The <dfn method for="Stream">textSync(source, options)</dfn> method performs the same steps, except that it uses {{Stream/bytesSync()}} with a {{ConsumeSyncOptions}} containing |options|["{{ConsumeSyncOptions/limit}}"], if present.
+The <dfn method for="Stream">textSync(source, options)</dfn> method performs the same steps, except that it uses {{Stream/bytesSync()}}, without awaiting, with a {{ConsumeSyncOptions}} containing |options|["{{ConsumeSyncOptions/limit}}"], if present.
 
 `Stream.arrayBuffer()` / `Stream.arrayBufferSync()` {#arraybuffer-method}
 --------------------------------------------------------------------------
@@ -1410,13 +1426,13 @@ The <dfn method for="Stream">textSync(source, options)</dfn> method performs the
 The <dfn method for="Stream">arrayBuffer(source, options)</dfn> method collects all bytes into an {{ArrayBuffer}}.
 
 <ol>
-<li>Let |bytes| be the result of {{Stream/bytes()}} with |source| and |options|.
+<li>Let |bytes| be the result of awaiting {{Stream/bytes()}} with |source| and |options|.
 <li>If |bytes| is a view over the entire buffer (offset 0, length equals buffer length), return the buffer directly.
 <li>Otherwise return a copy of the relevant region as a new {{ArrayBuffer}}.
 </ol>
 </div>
 
-The <dfn method for="Stream">arrayBufferSync(source, options)</dfn> method performs the same steps using {{Stream/bytesSync()}}.
+The <dfn method for="Stream">arrayBufferSync(source, options)</dfn> method performs the same steps using {{Stream/bytesSync()}}, without awaiting.
 
 `Stream.array()` / `Stream.arraySync()` {#array-method}
 --------------------------------------------------------
@@ -1467,7 +1483,7 @@ The <dfn method for="Stream">tap(callback)</dfn> method creates a stateless tran
 <li>Return a new stateless transform function that, when called with |chunks| (a batch, or `null` for the [=flush signal=]) and |options| (a {{TransformCallbackOptions}}), performs the following steps:
     <ol>
     <li>Let |result| be the result of calling |callback| with |chunks| and |options|, with `undefined` as the `this` value.
-    <li>Await |result| (if it is not a promise, this completes immediately). Its fulfillment value is ignored.
+    <li>Await |result|, as the ECMAScript `await` operator does, so that a thenable is followed even if it does not [=is a promise|qualify as a promise=]. Its fulfillment value is ignored.
     <li>Return |chunks| unchanged.
     </ol>
 </ol>
@@ -1496,23 +1512,27 @@ The <dfn method for="Stream">merge(...args)</dfn> method interleaves multiple as
 
 <ol>
 <li>Let |rawOptions| be `undefined`.
-<li>If |args| is not empty and its final element is an Object that {{Stream/from()}} would not accept as a source (it is not an {{ArrayBuffer}}, an {{ArrayBufferView}}, or a promise, and it has none of the `Symbol.for('Stream.toAsyncStreamable')`, `Symbol.for('Stream.toStreamable')`, `Symbol.asyncIterator`, and `Symbol.iterator` methods), remove it from |args| and set |rawOptions| to it.
+<li>If |args| is not empty and its final element is an Object that is not an {{ArrayBuffer}}, a {{SharedArrayBuffer}}, an {{ArrayBufferView}}, or a promise, and that has none of the `Symbol.for('Stream.toAsyncStreamable')`, `Symbol.for('Stream.toStreamable')`, `Symbol.asyncIterator`, and `Symbol.iterator` methods, remove it from |args| and set |rawOptions| to it. A final element that [=is a promise=] is therefore treated as a source, which {{Stream/from()}} then rejects with a {{TypeError}}.
 <li>Let |options| be the result of [=converted to an IDL value|converting=] |rawOptions| to a {{MergeOptions}}.
 <li>Let |signal| be |options|["{{MergeOptions/signal}}"] if present; otherwise `undefined`.
+<li>If |signal| is not `undefined` and [=AbortSignal/aborted=], return an async iterable whose iterator rejects every `next()` call with |signal|'s abort reason, and handles `return()` and `throw()`, as the iterable that {{Stream/pull()}} returns for an already aborted signal does. No element of |args| is normalized, and no iterator is obtained from any of them.
 <li>Let |sources| be the result of calling {{Stream/from()}} with each element of |args|, in order.
 <li>Let |ready| be an empty queue. Each entry is either a batch together with the source it came from, or an error.
-<li>Return a new `AsyncIterable<Uint8Array[]>` whose iterator behaves as follows on each `next()` call:
+<li>Let |finished| be `false`. It is set to `true` when a `next()` call returns a done result, when a `next()` call rejects with an error from a source, and when `return()` is called.
+<li>Return a new `AsyncIterable<Uint8Array[]>` whose iterator serves `next()` and `throw()` calls in order: a call made while an earlier call is still pending waits until that call has settled. Once no earlier call is pending, the iterator behaves as follows on a `next()` call:
     <ol>
+    <li>If |finished| is `true`, return `{ done: true, value: undefined }`. This is checked first, so a merge that has finished returns done even if |signal| aborts later.
     <li>If |signal| is not `undefined` and is [=AbortSignal/aborted=], [=merge/close the merge=] and reject with |signal|'s abort reason. This also applies to every later call.
     <li>If this is the first `next()` call, get an async iterator from each element of |sources|. These are the active iterators. No iterator is obtained from any source before this point.
     <li>For each active iterator that has no pending `next()` promise and none of whose batches are in |ready|, call its `next()` method once and store the resulting promise.
     <li>If |ready| is not empty, go to the last step.
-    <li>If there are no active iterators, return `{ done: true, value: undefined }`.
+    <li>If there are no active iterators, set |finished| to `true` and return `{ done: true, value: undefined }`.
     <li>Wait for any one of the pending `next()` promises to settle, or for |signal| to abort. If |signal| aborts, [=merge/close the merge=] and reject with |signal|'s abort reason. Otherwise, for each pending promise that has settled: if it fulfilled with a result that is not done, enqueue its value and source into |ready|; if it fulfilled with a done result, remove that iterator from the active iterators; if it rejected with |e|, remove that iterator from the active iterators and enqueue |e| into |ready|. If |ready| is empty, repeat this step after calling `next()` on any active iterator that has no pending promise.
-    <li>Dequeue the first entry from |ready|. If it is an error |e|, [=merge/close the merge=] and reject with |e|. Otherwise, return an iterator result whose value is its batch and whose done is `false`.
+    <li>Dequeue the first entry from |ready|. If it is an error |e|, set |finished| to `true`, [=merge/close the merge=], and reject with |e|. Otherwise, return an iterator result whose value is its batch and whose done is `false`.
     </ol>
 <li>To <dfn for="merge" lt="close the merge|closes the merge">close the merge</dfn>: call `return()` on each active iterator (including those with a pending `next()`), discard |ready|, and remove all active iterators. Implementations may report errors thrown or rejected by those `return()` calls by combining them with the error being reported into a `SuppressedError`; otherwise they are ignored.
-<li>Calling `return()` on the merged iterator [=merge/closes the merge=] and returns `{ done: true, value: undefined }`.
+<li>Calling `return()` on the merged iterator sets |finished| to `true`, [=merge/closes the merge=], and returns `{ done: true, value: undefined }`. If `return()` is called before the first `next()` call, no iterator is obtained from any element of |sources|. The promises returned by the sources' `return()` methods are not awaited, as for {{Stream/pull()}}. Every `next()` call on the merged iterator that is pending when `return()` is called, including calls waiting behind an earlier call, resolves with `{ done: true, value: undefined }`, and every `throw()` call that is still waiting rejects with the value passed to it.
+<li>A `throw()` call on the merged iterator, once no earlier call is pending, is handled as a `return()` call made at that time, and then rejects with the value passed to it. After it, later `next()` calls return `{ done: true, value: undefined }`.
 </ol>
 
 A source's next `next()` call is only made after the batch from its previous result has been dequeued from |ready| and returned to the consumer. Each source therefore has at most one pending `next()` call and at most one batch in |ready| at any time, so |ready| never holds more batches than there are sources. When multiple sources settle between consumer pulls, their batches are delivered in settlement order on subsequent pulls.
@@ -1636,10 +1656,11 @@ The <dfn method for="Stream">broadcastFrom(input, options)</dfn> method creates 
     <li>If |result| is not an Object, throw a {{TypeError}}.
     <li>Return |result|.
     </ol>
-<li>Let |normalized| be the result of {{Stream/from()}} with |input|.
 <li>Set |options| to the result of [=converted to an IDL value|converting=] |options| to a {{BroadcastOptions}}.
 <li>Let «[ "writer" → |writer|, "broadcast" → |broadcast| ]» be the result of {{Stream/broadcast()}} with |options|.
 <li>Let |signal| be |options|["{{BroadcastOptions/signal}}"] if present; otherwise `undefined`.
+<li>If |signal| is not `undefined` and is [=AbortSignal/aborted=], return |broadcast|, which {{Stream/broadcast()}} has already cancelled with |signal|'s abort reason. |input| is not normalized, and no iterator is obtained from it.
+<li>Let |normalized| be the result of {{Stream/from()}} with |input|.
 <li>Start the following steps without waiting for them to finish:
     <ol>
     <li>Asynchronously iterate |normalized|. For each |batch| yielded, if |writer|.{{Writer/writevSync()}} with |batch| returns `false`, await |writer|.{{Writer/writev()}} with |batch| and «[ "signal" → |signal| ]».
@@ -1666,19 +1687,16 @@ The <dfn method for="Stream">share(source, options)</dfn> method creates a [=sha
     <li>If |result| is not an Object, throw a {{TypeError}}.
     <li>Return |result|.
     </ol>
-<li>Let |normalized| be the result of {{Stream/from()}} with |source|.
 <li>Set |options| to the result of [=converted to an IDL value|converting=] |options| to a {{ShareOptions}}.
 <li>If |options|["{{ShareOptions/budget}}"] is present and is 0, throw a {{RangeError}}.
 <li>Let |budget| be |options|["{{ShareOptions/budget}}"] if present; otherwise an implementation-defined default that must be at least 16384 bytes.
 <li>Let |backpressure| be |options|["{{ShareOptions/backpressure}}"].
+<li>Let |signal| be |options|["{{ShareOptions/signal}}"] if present; otherwise `undefined`.
+<li>If |signal| is not `undefined` and is [=AbortSignal/aborted=], return a new {{Share}} object that is already cancelled with |signal|'s abort reason, as if {{Share/cancel()}} had been called on it with that reason. |source| is not normalized, and no iterator is obtained from it.
+<li>Let |normalized| be the result of {{Stream/from()}} with |source|.
 <li>Create a shared buffer with [=byte budget=] |budget|. The source iterator is created lazily, when a consumer first calls `next()`.
 <li>Let |share| be a new {{Share}} object backed by the shared buffer, |backpressure| policy, and |normalized| as the upstream source.
-<li>Let |signal| be |options|["{{ShareOptions/signal}}"] if present; otherwise `undefined`.
-<li>If |signal| is not `undefined`:
-    <ol>
-    <li>If |signal| is [=AbortSignal/aborted=], call |share|.{{Share/cancel()}} with |signal|'s abort reason.
-    <li>Otherwise, [=AbortSignal/add=] the following abort steps to |signal|: call |share|.{{Share/cancel()}} with |signal|'s abort reason. Once the source is exhausted or errored and no consumers remain, or the share is cancelled, these steps are removed from |signal|.
-    </ol>
+<li>If |signal| is not `undefined`, [=AbortSignal/add=] the following abort steps to |signal|: call |share|.{{Share/cancel()}} with |signal|'s abort reason. Once the source is exhausted or errored and no consumers remain, or the share is cancelled, these steps are removed from |signal|.
 <li>Return |share|.
 </ol>
 </div>
@@ -1751,11 +1769,11 @@ The <dfn method for="Stream">shareSync(source, options)</dfn> method creates a s
     <li>If |result| is not an Object, throw a {{TypeError}}.
     <li>Return |result|.
     </ol>
-<li>Let |normalized| be the result of {{Stream/fromSync()}} with |source|.
 <li>Set |options| to the result of [=converted to an IDL value|converting=] |options| to a {{ShareSyncOptions}}.
 <li>If |options|["{{ShareSyncOptions/budget}}"] is present and is 0, throw a {{RangeError}}.
 <li>Let |budget| be |options|["{{ShareSyncOptions/budget}}"] if present; otherwise an implementation-defined default that must be at least 16384 bytes.
 <li>Let |backpressure| be |options|["{{ShareSyncOptions/backpressure}}"].
+<li>Let |normalized| be the result of {{Stream/fromSync()}} with |source|.
 <li>Create a shared buffer with [=byte budget=] |budget|. The source iterator is created lazily, when a consumer first calls `next()`.
 <li>Return a new {{SyncShare}} object backed by the shared buffer, |backpressure| policy, and |normalized| as the upstream source.
 </ol>
