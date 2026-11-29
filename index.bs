@@ -1234,13 +1234,18 @@ The <dfn method for="Stream">pipeToSync(source, ...args)</dfn> method is the syn
     <ol>
     <li>Let |batch| be the value of the result of calling |iterator|.`next()`.
     <li>For each |chunk| in |batch|, add |chunk|'s byte length to |totalBytes|.
-    <li>If |batch| contains more than one chunk and |writer| has a `writevSync` method, call |writer|.{{SyncWriter/writevSync()}} with |batch|; otherwise call |writer|.{{SyncWriter/writeSync()}} with each chunk in turn. If a call returns `false`, throw a {{RangeError}} indicating the destination's [=byte budget=] is exhausted.
+    <li>If |batch| contains more than one chunk and |writer| has a `writevSync` method, call |writer|.{{SyncWriter/writevSync()}} with |batch|; otherwise call |writer|.{{SyncWriter/writeSync()}} with each chunk in turn. If a call returns `false`:
+        <ol>
+        <li>[=Throw the stop reason=] of |writer|, if it has one.
+        <li>Throw a {{RangeError}} indicating the destination's [=byte budget=] is exhausted.
+        </ol>
     </ol>
 <li>If |preventClose| is `false` and |writer| has an `endSync` method:
     <ol>
     <li>Let |result| be the result of calling |writer|.{{SyncWriter/endSync()}}.
     <li>If |result| is less than 0 (the writer could not close synchronously):
         <ol>
+        <li>[=Throw the stop reason=] of |writer|, if it has one.
         <li>Let |error| be a new {{TypeError}} indicating that the destination could not be closed synchronously.
         <li>If |failOnIncompleteClose| is `true`, |preventFail| is `false`, and |writer| has a `fail` method, call |writer|.{{SyncWriter/fail()}} with |error|. If this throws, the exception is ignored.
         <li>Throw |error|. (This error is not handled by the error steps below.)
@@ -1257,6 +1262,17 @@ If any of the steps after |pipeline| is created throws an error |e|, including a
 <li>Throw |e|.
 </ol>
 </div>
+
+<div algorithm>
+To <dfn>throw the stop reason</dfn> of a writer |writer|:
+
+<ol>
+<li>Let |signal| be the result of getting the `signal` property of |writer|. Rethrow any exception.
+<li>If |signal| is an {{AbortSignal}} and is [=AbortSignal/aborted=], throw |signal|'s [=AbortSignal/abort reason=].
+</ol>
+</div>
+
+When a write is refused, or {{SyncWriter/endSync()}} returns −1, because the writer has stopped (for example, it was failed, or its consumer stopped reading), {{Stream/pipeToSync()}} throws the reason the writer stopped, as exposed by {{SyncWriter/signal}}, rather than a {{RangeError}} or {{TypeError}} that would wrongly suggest a full buffer or an incomplete close. {{SyncWriter/signal}} is read only in these cases, so a writer that creates it lazily does not create it for a pipe that succeeds. A writer without {{SyncWriter/signal}} gets the {{RangeError}} or {{TypeError}}.
 
 A `false` return from {{SyncWriter/writeSync()}} or {{SyncWriter/writevSync()}} means the writer did not accept the data. Because {{Stream/pipeToSync()}} has no asynchronous fallback, it throws in that case, so it never returns a byte count that includes data the writer refused.
 
