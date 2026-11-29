@@ -943,19 +943,19 @@ Shared and resizable memory is copied when it is received, so that the stream ne
 </div>
 
 <div algorithm>
-To <dfn>normalize a value</dfn> |value| in a |mode| that is either "async" or "sync", run the following steps. They return a list of {{Uint8Array}} objects, which may be empty. In "async" mode they may await.
+To <dfn>normalize a value</dfn> |value| in a |mode| that is "async", "sync", or "sync-in-async", run the following steps. They return a list of {{Uint8Array}} objects, which may be empty. In "async" and "sync-in-async" modes they may await. The "sync-in-async" mode is used by {{Stream/from()}} for the values yielded by a synchronous iterable: it awaits promises, rejects async values, and otherwise behaves as "sync" mode.
 
 <ol>
 <li>If |value| is a [=string value=], return « the result of [=UTF-8 encode|UTF-8 encoding=] |value| ».
 <li>If |value| is an {{ArrayBuffer}} or a {{SharedArrayBuffer}}, return « the result of [=receiving bytes=] from |value| ».
 <li>If |value| is an {{ArrayBufferView}}, return « the result of [=receiving bytes=] from |value| ».
 <li>If |value| is not an Object, throw a {{TypeError}}.
-<li>If |value| [=is a promise=]:
+<li>If |mode| is "async" or "sync-in-async" and |value| [=is a promise=]:
     <ol>
-    <li>If |mode| is "sync", throw a {{TypeError}}.
     <li>Let |resolved| be the result of awaiting |value|.
     <li>Return the result of [=normalize a value|normalizing=] |resolved| in |mode|.
     </ol>
+<li>If |mode| is "sync-in-async" and |value| has a method keyed by `Symbol.for('Stream.toAsyncStreamable')` or a `Symbol.asyncIterator` method, throw a {{TypeError}}. This applies even if |value| also has a `Symbol.for('Stream.toStreamable')` or `Symbol.iterator` method.
 <li>If |mode| is "async" and |value| has a method keyed by `Symbol.for('Stream.toAsyncStreamable')`:
     <ol>
     <li>Let |result| be the result of calling that method with |value| as the `this` value. If |result| [=is a promise=], set |result| to the result of awaiting it.
@@ -965,13 +965,17 @@ To <dfn>normalize a value</dfn> |value| in a |mode| that is either "async" or "s
 <li>If |value| has a method keyed by `Symbol.for('Stream.toStreamable')`:
     <ol>
     <li>Let |result| be the result of calling that method with |value| as the `this` value.
-    <li>If |result| is `null` or `undefined`, throw a {{TypeError}}.
+    <li>If |result| is `null` or `undefined`, or |result| [=is a promise=], throw a {{TypeError}}.
     <li>Return the result of [=normalize a value|normalizing=] |result| in |mode|.
     </ol>
 <li>If |mode| is "async" and |value| has a `Symbol.asyncIterator` method, asynchronously iterate |value|. For each yielded value |v|, [=normalize a value|normalize=] |v| in |mode| and append the resulting chunks, in order. Return the collected chunks.
 <li>If |value| has a `Symbol.iterator` method (including an array, such as a `Uint8Array[]` batch), iterate |value|. For each yielded value |v|, [=normalize a value|normalize=] |v| in |mode| and append the resulting chunks, in order. Return the collected chunks.
 <li>Throw a {{TypeError}}.
 </ol>
+
+In "sync" mode a promise is not awaited and is handled like any other object: a promise that has a `Symbol.iterator` method (or the `toStreamable` protocol) is used through it, and any other promise causes a {{TypeError}} in the last step.
+
+Note: The `toStreamable` protocol is synchronous: a promise returned by a `toStreamable` method causes a {{TypeError}} in every mode, both here and at the top level of {{Stream/from()}} and {{Stream/fromSync()}}, rather than being awaited. An object whose conversion is asynchronous should implement the `toAsyncStreamable` protocol, whose result may be a promise.
 
 A method "keyed by" a symbol means a property with that key whose value is callable; a non-callable property is treated as absent. If an error is thrown while iterating a nested iterable or async iterable, that iterator is closed as by IteratorClose or AsyncIteratorClose. The protocol steps may recurse without limit (for example, if a `toStreamable` method returns its own receiver); implementations may limit the depth of this recursion and throw a {{RangeError}} when the limit is exceeded.
 </div>
@@ -981,12 +985,12 @@ The <dfn method for="Stream">from(input)</dfn> method creates an `AsyncIterable<
 
 <ol>
 <li>If |input| is `null` or `undefined`, throw a {{TypeError}}.
-<li>If |input| is a [=string value=], an {{ArrayBuffer}}, or an {{ArrayBufferView}}, return an async iterable yielding a single batch, the result of [=normalize a value|normalizing=] |input| in "async" mode.
+<li>If |input| is a [=string value=], an {{ArrayBuffer}}, a {{SharedArrayBuffer}}, or an {{ArrayBufferView}}, return an async iterable yielding a single batch, the result of [=normalize a value|normalizing=] |input| in "async" mode.
 <li>If |input| [=is a promise=], throw a {{TypeError}}.
 <li>If |input| has a method keyed by `Symbol.for('Stream.toAsyncStreamable')`, call that method with |input| as the `this` value and let |result| be the result. If |result| is `null` or `undefined`, throw a {{TypeError}}. If |result| [=is a promise=], return an async iterable that, when first pulled, awaits |result| and then yields the batches of {{Stream/from()}} applied to the resolved value (rejecting with a {{TypeError}} if that value is `null` or `undefined`). Otherwise, return the result of {{Stream/from()}} with |result|. This step takes precedence over the `toStreamable` protocol and the iteration protocols below.
 <li>If |input| has a method keyed by `Symbol.for('Stream.toStreamable')`, call that method with |input| as the `this` value and let |result| be the result. If |result| is `null` or `undefined`, throw a {{TypeError}}. Return the result of {{Stream/from()}} with |result|. This step takes precedence over the iteration protocols below.
 <li>If |input| has a `Symbol.asyncIterator` method, then if |input| is an async iterable created by the implementation that is known to yield only normalized `Uint8Array[]` batches (for example, the `readable` returned by {{Stream/push()}}, or a [=pull pipeline=] returned by {{Stream/pull()}}), the implementation may return |input| itself. Otherwise, return a new `AsyncIterable<Uint8Array[]>` that, when iterated, gets an async iterator from |input| and, for each value |v| it yields, lets |chunks| be the result of [=normalize a value|normalizing=] |v| in "async" mode and, if |chunks| is not empty, yields |chunks| as a batch.
-<li>If |input| has a `Symbol.iterator` method, return a new `AsyncIterable<Uint8Array[]>` that iterates |input| in the same way, except that nested async iterables and the `toAsyncStreamable` protocol are not supported and cause a {{TypeError}} during normalization. Nested promises are still awaited.
+<li>If |input| has a `Symbol.iterator` method, return a new `AsyncIterable<Uint8Array[]>` that iterates |input| in the same way, except that it gets a (synchronous) iterator from |input| and normalizes each value |v| it yields in "sync-in-async" mode. Nested promises are therefore awaited, while nested async iterables and objects that have the `toAsyncStreamable` protocol cause a {{TypeError}}, at any depth.
 <li>Throw a {{TypeError}}.
 </ol>
 
@@ -1013,13 +1017,13 @@ The <dfn method for="Stream">fromSync(input)</dfn> method creates an `Iterable<U
 
 <ol>
 <li>If |input| is `null` or `undefined`, throw a {{TypeError}}.
-<li>If |input| is a [=string value=], an {{ArrayBuffer}}, or an {{ArrayBufferView}}, return an iterable yielding a single batch, the result of [=normalize a value|normalizing=] |input| in "sync" mode.
-<li>If |input| has a method keyed by `Symbol.for('Stream.toStreamable')`, call that method with |input| as the `this` value and let |result| be the result. If |result| is `null` or `undefined`, throw a {{TypeError}}. Return the result of {{Stream/fromSync()}} with |result|.
+<li>If |input| is a [=string value=], an {{ArrayBuffer}}, a {{SharedArrayBuffer}}, or an {{ArrayBufferView}}, return an iterable yielding a single batch, the result of [=normalize a value|normalizing=] |input| in "sync" mode.
+<li>If |input| has a method keyed by `Symbol.for('Stream.toStreamable')`, call that method with |input| as the `this` value and let |result| be the result. If |result| is `null` or `undefined`, or |result| [=is a promise=], throw a {{TypeError}}. Return the result of {{Stream/fromSync()}} with |result|.
 <li>If |input| has a `Symbol.iterator` method, return a new `Iterable<Uint8Array[]>` that, when iterated, gets an iterator from |input| and, for each value |v| it yields, lets |chunks| be the result of [=normalize a value|normalizing=] |v| in "sync" mode and, if |chunks| is not empty, yields |chunks| as a batch.
 <li>Throw a {{TypeError}}.
 </ol>
 
-The `toAsyncStreamable` protocol is not consulted: an object that has it is handled as if the property were absent, so an object that has only that protocol causes a {{TypeError}}. Async inputs therefore cause a {{TypeError}}: objects with `Symbol.asyncIterator` and no `Symbol.iterator`, and promises (even if the promise would resolve to a synchronous streamable type such as a string, {{Uint8Array}}, or iterable). Because the `Symbol.iterator` step comes first, an object that is a promise and also has a `Symbol.iterator` method is iterated. Early termination, batch boundaries, and aliasing are as for {{Stream/from()}}.
+The `toAsyncStreamable` protocol is not consulted: an object that has it is handled as if the property were absent, so an object that has only that protocol causes a {{TypeError}}. Async inputs therefore cause a {{TypeError}}: objects with `Symbol.asyncIterator` and no `Symbol.iterator`, and promises (even if the promise would resolve to a synchronous streamable type such as a string, {{Uint8Array}}, or iterable). A promise is not awaited and is otherwise treated as any other object, at the top level and when nested (see [=normalize a value=]): one that also has a `Symbol.iterator` method is iterated. Early termination, batch boundaries, and aliasing are as for {{Stream/from()}}.
 </div>
 
 
@@ -1187,7 +1191,7 @@ To <dfn>normalize transform output</dfn> given |value| and a |mode| that is "asy
 <li>If |chunks| is empty, return `null`. Otherwise, return |chunks|.
 </ol>
 
-In a sync pipeline, a promise or an async iterable returned by a transform is neither awaited nor iterated, and causes a {{TypeError}} (unless it also has a `Symbol.iterator` method).
+In a sync pipeline, a promise or an async iterable returned by a transform is neither awaited nor iterated asynchronously. It causes a {{TypeError}} unless it also has a `Symbol.for('Stream.toStreamable')` or `Symbol.iterator` method, which is then used as for any other object (see [=normalize a value=]).
 </div>
 
 
@@ -1830,7 +1834,7 @@ ToStreamable protocols {#protocol-tostreamable}
 
 <dl>
   <dt>`Symbol.for('Stream.toStreamable')`</dt>
-  <dd>A method returning a synchronous streamable representation. The return value may be any type accepted by {{Stream/from()}} or {{Stream/fromSync()}}: a {{USVString}}, {{ArrayBuffer}}, {{ArrayBufferView}}, or an object with `Symbol.iterator`. Used by both sync and async paths.</dd>
+  <dd>A method returning a synchronous streamable representation. The return value may be any type accepted by {{Stream/from()}} or {{Stream/fromSync()}}: a [=string value=], {{ArrayBuffer}}, {{SharedArrayBuffer}}, {{ArrayBufferView}}, or an object with `Symbol.iterator`. It must not return a promise (see [=normalize a value=]). Used by both sync and async paths.</dd>
 
   <dt>`Symbol.for('Stream.toAsyncStreamable')`</dt>
   <dd>A method returning (or returning a promise resolving to) an async streamable representation. Used by {{Stream/from()}} only (not by sync functions). When both protocols are present, async paths prefer `toAsyncStreamable`.</dd>
