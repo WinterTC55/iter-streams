@@ -568,7 +568,7 @@ When called, it performs the following steps:
 <li>Let |writer| be a new [=push writer=] whose [=push writer/budget=] is |budget| and whose [=push writer/policy=] is |backpressure|.
 <li>Let |pipelineController| be the result of [=creating a pipeline controller=] given |signal|.
 <li>Let |bufferIterable| be an async iterable whose iterator, on each `next()` call, returns the result of [=reading from a push writer=] |writer|.
-<li>Let |readable| be the result of [=compose transform pipeline=] with |bufferIterable|, |transforms|, and a {{TransformCallbackOptions}} with signal set to |pipelineController|'s signal.
+<li>Let |readable| be the result of [=compose transform pipeline=] with |bufferIterable|, |transforms|, and |pipelineController|'s signal.
 <li>When the consumer stops iterating |readable| before it completes:
     <ol>
     <li>If it stopped by calling the iterator's `return()` method, [=AbortController/signal abort=] |pipelineController| and [=cancel a push writer|cancel=] |writer| with no error.
@@ -920,20 +920,23 @@ Pull pipelines {#pull-section}
 The <dfn method for="Stream">pull(source, ...args)</dfn> method creates a [=pull pipeline=], a lazy transform chain.
 
 <ol>
-<li>Let |normalized| be the result of calling {{Stream/from()}} with |source|.
-<li>Let |transforms| be an empty list and |options| be an empty {{PullOptions}}.
-<li>[=Parse variadic transform arguments=] from the remaining |args| into |transforms| and |options|.
+<li>Let (|transforms|, |rawOptions|) be the result of [=parse variadic transform arguments=] from the remaining |args|.
+<li>Let |options| be the result of [=converted to an IDL value|converting=] |rawOptions| to a {{PullOptions}}.
 <li>Let |signal| be |options|["{{PullOptions/signal}}"] if present; otherwise `undefined`.
-<li>If |signal| is not `undefined` and [=AbortSignal/aborted=], return an async iterable that immediately throws the abort reason.
-<li>Let |pipelineController| be a new {{AbortController}}. If |signal| is not `undefined`, set |pipelineController|'s signal to follow |signal|.
-<li>If |pipelineController|'s signal aborts before a pull from the returned async iterable settles, reject that pull with |pipelineController|'s abort reason. Future pulls must also reject with that reason.
-<li>If |pipelineController|'s signal aborts while waiting for an upstream source iterator's `next()` result, first call that upstream iterator's `return()` method if present, and then reject the returned async iterable's pending pull with the abort reason. Rejecting the pull does not wait for the promise returned by `return()` to settle, and does not require canceling the promise returned by the upstream `next()` call.
-<li>If |pipelineController|'s signal aborts while no pull from the returned async iterable is pending, the upstream source iterator, if it has been created and has not already completed, must be closed by calling its `return()` method (if present) no later than when the next pull from the returned async iterable is made. The implementation may call `return()` as soon as the signal aborts. If `return()` has not yet been called when the next pull is made, it is called first, and then that pull is rejected with the abort reason, as in the previous step. In either case, `return()` is called on the upstream iterator at most once. Calling `return()` on the returned async iterable's iterator also closes the upstream iterator, if it has not been closed already.
-<li>Let |transformOptions| be a {{TransformCallbackOptions}} with signal set to |pipelineController|'s signal.
-<li>Let |composed| be the result of [=compose transform pipeline=] with |normalized|, |transforms|, and |transformOptions|.
-<li>Return |composed|. On return (consumer breaks), the pipeline controller is aborted.
+<li>If |signal| is not `undefined` and [=AbortSignal/aborted=], return an async iterable whose iterator rejects every `next()` call with |signal|'s abort reason. |source| is not normalized, and no iterator is obtained from it.
+<li>Let |normalized| be the result of calling {{Stream/from()}} with |source|.
+<li>Let |pipelineController| be the result of [=creating a pipeline controller=] given |signal|.
+<li>Let |composed| be the result of [=compose transform pipeline=] with |normalized|, |transforms|, and |pipelineController|'s signal.
+<li>If |signal| aborts before a pull from |composed| settles, reject that pull with |signal|'s abort reason. Future pulls must also reject with that reason.
+<li>If |signal| aborts while a pull from |composed| is waiting for an upstream iterator's `next()` result, first call the `return()` method, if present, of the iterator obtained from |normalized| and of each iterator returned by a stateful transform that has not completed, outermost first, and then reject the pending pull with the abort reason. Rejecting the pull does not wait for the promises returned by `return()` to settle, and does not require canceling the promise returned by the upstream `next()` call.
+<li>If |signal| aborts while no pull from |composed| is pending, those iterators, if they have been created and have not already completed, must be closed by calling their `return()` methods (if present) no later than when the next pull from |composed| is made. The implementation may call `return()` as soon as the signal aborts. If `return()` has not yet been called when the next pull is made, it is called first, and then that pull is rejected with the abort reason, as in the previous step. In either case, `return()` is called on each iterator at most once.
+<li>If the consumer calls `return()` on |composed|'s iterator, [=AbortController/signal abort=] |pipelineController|, then close those iterators (if they have not been closed already) by calling their `return()` methods, outermost first. Later pulls return `{ done: true, value: undefined }`.
+<li>If a pull from |composed| rejects with an error |e| other than an abort of |signal|, [=AbortController/signal abort=] |pipelineController| with |e|. Later pulls return `{ done: true, value: undefined }`.
+<li>Return |composed|.
 </ol>
 </div>
+
+The signal passed to transforms (|pipelineController|'s signal) aborts when |signal| aborts, when the consumer calls `return()`, and when the pipeline fails. It is not aborted when the pipeline completes normally. On `return()`, it is aborted before the transforms' iterators are closed, so a transform can observe the abort while it cleans up.
 
 `Stream.pullSync()` {#pullsync-method}
 --------------------------------------
@@ -949,6 +952,8 @@ The <dfn method for="Stream">pullSync(source, ...args)</dfn> method creates a sy
 <li>Return |composed|.
 </ol>
 
+Calling `return()` on the returned iterable's iterator closes the iterators returned by stateful transforms and the iterator obtained from |normalized|, as described in [=compose sync transform pipeline=].
+
 Note: Unlike {{Stream/pull()}}, `pullSync` does not accept an options dictionary (there is no cancellation signal for synchronous pipelines). All arguments after |source| must be sync transforms.
 </div>
 
@@ -963,12 +968,16 @@ Transforms come in two forms, distinguished by whether the value is a function o
 
 <div algorithm>
 To determine whether an argument is a <dfn>transform argument</dfn>: if it is a function, it is a stateless transform; if it is an object with a `"transform"` property that is a function, it is a stateful transform; otherwise, it is not a transform.
+
+The `"transform"` property of a stateful transform is read once, when the arguments are parsed, and the function read then is the one that is called. A stateless transform function is called with `undefined` as the `this` value. A stateful transform's `"transform"` function is called with the transform object as the `this` value.
 </div>
 
-Transform return values are flexible. A transform may return: `null` (no output), `Uint8Array[]` (a batch), a single {{Uint8Array}}, a {{USVString}} (UTF-8 encoded), an iterable or async iterable (flattened), or a promise (awaited, async only).
+Stateless transform return values are flexible. A stateless transform may return: `null` (no output), `Uint8Array[]` (a batch), a single {{Uint8Array}}, a {{USVString}} (UTF-8 encoded), an iterable or async iterable (flattened), or a promise (awaited, async only). A stateful transform's `"transform"` function must return an async iterable or an iterable (in a sync pipeline, an iterable); its return value is not awaited, and any other value causes a {{TypeError}} when the pipeline is first pulled. Each value that iterable yields is [=normalize transform output|normalized=] in the same way as a stateless transform's return value, and values that normalize to `null` are skipped.
+
+Each transform receives its own {{TransformCallbackOptions}} object, created when the pipeline is composed. All of the objects created for one pipeline have the same signal.
 
 <div algorithm>
-To <dfn>compose transform pipeline</dfn> given a source async iterable |source|, a list of transforms |transforms|, and a {{TransformCallbackOptions}} |options|:
+To <dfn>compose transform pipeline</dfn> given a source async iterable |source|, a list of transforms |transforms|, and an {{AbortSignal}} |signal|, return a new async iterable |composed|. When the first `next()` call is made on |composed|'s iterator, run the following steps to produce the composed iterable, and then forward that `next()` call and all later `next()` and `return()` calls to an iterator obtained from it. No transform function is called before that first `next()` call.
 
 <ol>
 <li>Let |current| be |source|.
@@ -978,12 +987,14 @@ To <dfn>compose transform pipeline</dfn> given a source async iterable |source|,
     <li>If |transform| is a stateless transform (a function), append it to |statelessRun|.
     <li>If |transform| is a stateful transform (an object with a `"transform"` method):
         <ol>
-        <li>If |statelessRun| is not empty, set |current| to the result of [=apply a stateless run=] with |current|, |statelessRun|, and |options|. Reset |statelessRun| to an empty list.
+        <li>If |statelessRun| is not empty, set |current| to the result of [=apply a stateless run=] with |current|, |statelessRun|, and |signal|. Reset |statelessRun| to an empty list.
         <li>Let |wrappedSource| be a new async iterable that pulls from |current| and appends a final `null` value (the [=flush signal=]) after the source is exhausted.
-        <li>Set |current| to the result of calling |transform|'s `"transform"` method with (|wrappedSource|, |options|). The returned async iterable becomes the new upstream for subsequent transforms.
+        <li>Let |options| be a new {{TransformCallbackOptions}} whose signal is |signal|.
+        <li>Let |output| be the result of calling |transform|'s `"transform"` function with (|wrappedSource|, |options|) and |transform| as the `this` value.
+        <li>Set |current| to a new async iterable that iterates |output| (as an async iterable if it has a `Symbol.asyncIterator` method, otherwise as an iterable) and, for each value |v| it yields, lets |batch| be the result of [=normalize transform output|normalizing=] |v| in "async" mode and, if |batch| is not `null`, yields |batch|. This becomes the new upstream for subsequent transforms.
         </ol>
     </ol>
-<li>If |statelessRun| is not empty after processing all transforms, set |current| to the result of [=apply a stateless run=] with |current|, |statelessRun|, and |options|.
+<li>If |statelessRun| is not empty after processing all transforms, set |current| to the result of [=apply a stateless run=] with |current|, |statelessRun|, and |signal|.
 <li>Return |current|.
 </ol>
 
@@ -997,7 +1008,7 @@ where each layer only executes when the outermost consumer pulls.
 </div>
 
 <div algorithm>
-To <dfn>compose sync transform pipeline</dfn> given a source iterable |source| and a list of sync transforms |transforms|:
+To <dfn>compose sync transform pipeline</dfn> given a source iterable |source| and a list of sync transforms |transforms|, return a new iterable that, when the first `next()` call is made on its iterator, runs the following steps and then forwards that call and all later `next()` and `return()` calls to an iterator obtained from the result:
 
 <ol>
 <li>Let |current| be |source|.
@@ -1009,7 +1020,8 @@ To <dfn>compose sync transform pipeline</dfn> given a source iterable |source| a
         <ol>
         <li>If |statelessRun| is not empty, set |current| to the result of [=apply a stateless run=] with |current| and |statelessRun|. Reset |statelessRun| to an empty list.
         <li>Let |wrappedSource| be a new iterable that pulls from |current| and appends a final `null` value (the [=flush signal=]) after the source is exhausted.
-        <li>Set |current| to the result of calling |transform|'s `"transform"` method with |wrappedSource|. The returned iterable becomes the new upstream.
+        <li>Let |output| be the result of calling |transform|'s `"transform"` function with |wrappedSource| and |transform| as the `this` value.
+        <li>Set |current| to a new iterable that iterates |output| and, for each value |v| it yields, lets |batch| be the result of [=normalize transform output|normalizing=] |v| in "sync" mode and, if |batch| is not `null`, yields |batch|. This becomes the new upstream.
         </ol>
     </ol>
 <li>If |statelessRun| is not empty, set |current| to the result of [=apply a stateless run=] with |current| and |statelessRun|.
@@ -1017,10 +1029,12 @@ To <dfn>compose sync transform pipeline</dfn> given a source iterable |source| a
 </ol>
 
 Note: Sync stateless transforms receive `(chunks)` with no options parameter (there is no {{TransformCallbackOptions}} for sync transforms, as there is no cancellation signal). Sync stateful transforms receive `(source)` only.
+
+Calling `return()` on the composed iterable's iterator calls `return()` on the iterators it is reading from, closing the iterators returned by stateful transforms and the source iterator.
 </div>
 
 <div algorithm>
-To <dfn>apply a stateless run</dfn> given an upstream iterable |upstream| (async for [=compose transform pipeline=], sync for [=compose sync transform pipeline=]), a non-empty list of stateless transforms |run|, and, in the async case, a {{TransformCallbackOptions}} |options|, return a new iterable of the same kind as |upstream| that behaves as follows. In the async case each function is called with a batch (or `null`) and |options|; in the sync case it is called with the batch (or `null`) only. [=Normalize transform output|Normalizing=] uses "async" mode in the async case and "sync" mode in the sync case.
+To <dfn>apply a stateless run</dfn> given an upstream iterable |upstream| (async for [=compose transform pipeline=], sync for [=compose sync transform pipeline=]), a non-empty list of stateless transforms |run|, and, in the async case, an {{AbortSignal}} |signal|, return a new iterable of the same kind as |upstream| that behaves as follows. In the async case, a new {{TransformCallbackOptions}} whose signal is |signal| is created for each function in |run|, and each call to that function passes a batch (or `null`) and that function's options object; in the sync case each function is called with the batch (or `null`) only. Each function is called with `undefined` as the `this` value. [=Normalize transform output|Normalizing=] uses "async" mode in the async case and "sync" mode in the sync case.
 
 <ol>
 <li>For each |batch| pulled from |upstream|:
@@ -1043,7 +1057,7 @@ To <dfn>apply a stateless run</dfn> given an upstream iterable |upstream| (async
     </ol>
 </ol>
 
-Every stateless transform in a pipeline receives the [=flush signal=], whether it is followed by a stateful transform or is at the end of the pipeline. A stateless run that precedes a stateful transform is flushed before the stateful transform's source yields its own `null`.
+When the source completes normally, every stateless transform in a pipeline receives the [=flush signal=], whether it is followed by a stateful transform or is at the end of the pipeline. When the pipeline ends because of an error, an abort, or a call to `return()`, the flush signal is not delivered. A stateless run that precedes a stateful transform is flushed before the stateful transform's source yields its own `null`.
 </div>
 
 <div algorithm>
@@ -1070,18 +1084,53 @@ Pipe operations {#pipe-section}
 The <dfn method for="Stream">pipeTo(source, ...args)</dfn> method asynchronously consumes |source| and writes to a {{Writer}} destination, with optional transforms. Returns a promise resolving to the total bytes written.
 
 <ol>
-<li>Let |normalized| be the result of calling {{Stream/from()}} with |source|.
-<li>Let (|transforms|, |writer|, |options|) be the result of [=parse pipeTo arguments=] from the remaining |args| with |requiredMethod| set to `"write"`.
+<li>Let (|transforms|, |writer|, |rawOptions|) be the result of [=parse pipeTo arguments=] from the remaining |args| with |requiredMethod| set to `"write"`.
+<li>Let |options| be the result of [=converted to an IDL value|converting=] |rawOptions| to a {{PipeToOptions}}.
 <li>Let |signal| be |options|["{{PipeToOptions/signal}}"] if present; otherwise `undefined`.
 <li>Let |preventClose| be |options|["{{PipeToOptions/preventClose}}"] and |preventFail| be |options|["{{PipeToOptions/preventFail}}"].
-<li>Let |pullOptions| be a new {{PullOptions}} with signal set to |signal| if present.
-<li>Let |pipeline| be the result of {{Stream/pull()}} with |normalized|, the extracted |transforms|, and |pullOptions|.
+<li>Let |pipeline| be the result of {{Stream/pull()}} with |source|, the extracted |transforms|, and a {{PullOptions}} whose signal is |signal| if present.
+<li>Let |iterator| be the result of getting an async iterator from |pipeline|.
 <li>Let |totalBytes| be 0.
-<li>Asynchronously iterate |pipeline|. For each |batch| yielded, for each |chunk| in |batch|, add |chunk|'s byte length to |totalBytes|. Then write the batch to |writer|: if |writer| has a `writev` method, call |writer|.{{Writer/writev()}} with |batch| and «[ "signal" → |signal| ]»; otherwise call |writer|.{{Writer/write()}} for each chunk, passing |signal| in the {{WriteOptions}}.
-<li>On successful completion, if |preventClose| is `false` and |writer| has an `end` method, call |writer|.{{Writer/end()}} with «[ "signal" → |signal| ]».
-<li>On error |e|, if |preventFail| is `false` and |writer| has a `fail` method, call |writer|.{{Writer/fail()}} with |e|. Re-throw |e|.
-<li>Return [=a promise resolved with=] |totalBytes|.
+<li>Repeat, until |iterator| reports that it is done:
+    <ol>
+    <li>Let |batch| be the value of the result of awaiting |iterator|.`next()`.
+    <li>For each |chunk| in |batch|, add |chunk|'s byte length to |totalBytes|.
+    <li>[=Write a batch to a writer|Write=] |batch| to |writer| with |signal|.
+    </ol>
+<li>If |preventClose| is `false` and |writer| has an `end` method:
+    <ol>
+    <li>If |writer| has an `endSync` method and calling it returns a number greater than or equal to 0, the writer is closed; continue with the next step.
+    <li>Otherwise, await the result of calling |writer|.{{Writer/end()}} with «[ "signal" → |signal| ]».
+    </ol>
+<li>Return |totalBytes|.
 </ol>
+
+If any of the steps after the arguments are parsed throws or rejects with an error |e|, including an error from iterating |pipeline|, from a write, or from closing |writer|:
+
+<ol>
+<li>If |e| did not come from iterating |pipeline|, close |iterator| by calling its `return()` method and awaiting the result. An error from `return()` is ignored.
+<li>If |preventFail| is `false` and |writer| has a `fail` method, call |writer|.{{Writer/fail()}} with |e|. If this throws, the exception is ignored.
+<li>Reject the promise returned by {{Stream/pipeTo()}} with |e|.
+</ol>
+</div>
+
+<div algorithm>
+To <dfn>write a batch to a writer</dfn> |writer| given a batch |batch| and a signal |signal| (an {{AbortSignal}} or `undefined`):
+
+<ol>
+<li>If |batch| contains more than one chunk and |writer| has a `writev` method:
+    <ol>
+    <li>If |writer| has a `writevSync` method and calling it with |batch| returns `true`, return.
+    <li>Await the result of calling |writer|.{{Writer/writev()}} with |batch| and «[ "signal" → |signal| ]».
+    </ol>
+<li>Otherwise, for each |chunk| in |batch|, in order:
+    <ol>
+    <li>If |writer| has a `writeSync` method and calling it with |chunk| returns `true`, continue with the next chunk.
+    <li>Await the result of calling |writer|.{{Writer/write()}} with |chunk| and «[ "signal" → |signal| ]».
+    </ol>
+</ol>
+
+Writes are made one at a time: a write is not started until the previous one has completed. This is the [=try-fallback pattern=] applied to each write.
 </div>
 
 `Stream.pipeToSync()` {#pipetosync-method}
@@ -1092,23 +1141,37 @@ The <dfn method for="Stream">pipeToSync(source, ...args)</dfn> method is the syn
 
 <ol>
 <li>Let |normalized| be the result of calling {{Stream/fromSync()}} with |source|.
-<li>Let (|transforms|, |writer|, |options|) be the result of [=parse pipeTo arguments=] from the remaining |args| with |requiredMethod| set to `"writeSync"`.
+<li>Let (|transforms|, |writer|, |rawOptions|) be the result of [=parse pipeTo arguments=] from the remaining |args| with |requiredMethod| set to `"writeSync"`.
+<li>Let |options| be the result of [=converted to an IDL value|converting=] |rawOptions| to a {{PipeToSyncOptions}}.
 <li>Let |preventClose| be |options|["{{PipeToSyncOptions/preventClose}}"], |preventFail| be |options|["{{PipeToSyncOptions/preventFail}}"], and |failOnIncompleteClose| be |options|["{{PipeToSyncOptions/failOnIncompleteClose}}"].
 <li>Let |pipeline| be the result of [=compose sync transform pipeline=] with |normalized| and the extracted |transforms|.
+<li>Let |iterator| be the result of getting an iterator from |pipeline|.
 <li>Let |totalBytes| be 0.
-<li>Synchronously iterate |pipeline|. For each |batch| yielded, for each |chunk| in |batch|, add |chunk|'s byte length to |totalBytes|. Then write the batch to |writer|: if |writer| has a `writevSync` method, call |writer|.{{SyncWriter/writevSync()}} with |batch|; otherwise call |writer|.{{SyncWriter/writeSync()}} for each chunk. If the write returns `false`, throw a {{RangeError}} indicating the destination's [=byte budget=] is exhausted.
-<li>On error |e| during the previous step, if |preventFail| is `false` and |writer| has a `fail` method, call |writer|.{{SyncWriter/fail()}} with |e|. Re-throw |e|.
+<li>Repeat, until |iterator| reports that it is done:
+    <ol>
+    <li>Let |batch| be the value of the result of calling |iterator|.`next()`.
+    <li>For each |chunk| in |batch|, add |chunk|'s byte length to |totalBytes|.
+    <li>If |batch| contains more than one chunk and |writer| has a `writevSync` method, call |writer|.{{SyncWriter/writevSync()}} with |batch|; otherwise call |writer|.{{SyncWriter/writeSync()}} with each chunk in turn. If a call returns `false`, throw a {{RangeError}} indicating the destination's [=byte budget=] is exhausted.
+    </ol>
 <li>If |preventClose| is `false` and |writer| has an `endSync` method:
     <ol>
-    <li>Let |result| be the result of calling |writer|.{{SyncWriter/endSync()}}. If this throws an exception |e|, handle it as in the previous step.
-    <li>If |result| is −1 (the writer could not close synchronously):
+    <li>Let |result| be the result of calling |writer|.{{SyncWriter/endSync()}}.
+    <li>If |result| is less than 0 (the writer could not close synchronously):
         <ol>
         <li>Let |error| be a new {{TypeError}} indicating that the destination could not be closed synchronously.
-        <li>If |failOnIncompleteClose| is `true`, |preventFail| is `false`, and |writer| has a `fail` method, call |writer|.{{SyncWriter/fail()}} with |error|.
-        <li>Throw |error|.
+        <li>If |failOnIncompleteClose| is `true`, |preventFail| is `false`, and |writer| has a `fail` method, call |writer|.{{SyncWriter/fail()}} with |error|. If this throws, the exception is ignored.
+        <li>Throw |error|. (This error is not handled by the error steps below.)
         </ol>
     </ol>
 <li>Return |totalBytes|.
+</ol>
+
+If any of the steps after |pipeline| is created throws an error |e|, including an error from iterating |pipeline|, a {{RangeError}} from a refused write, or an error thrown by {{SyncWriter/endSync()}}:
+
+<ol>
+<li>If |e| did not come from iterating |pipeline|, close |iterator| by calling its `return()` method. An error from `return()` is ignored.
+<li>If |preventFail| is `false` and |writer| has a `fail` method, call |writer|.{{SyncWriter/fail()}} with |e|. If this throws, the exception is ignored.
+<li>Throw |e|.
 </ol>
 </div>
 
@@ -1350,7 +1413,7 @@ The <dfn method for="Broadcast">push(...args)</dfn> method creates a new consume
 <li>Create a new cursor at the oldest entry still in the shared buffer (or at the current write position if the buffer is empty), so the new consumer first reads all data still buffered.
 <li>Let |pipelineController| be a new {{AbortController}}. If |options|["{{PullOptions/signal}}"] is present, set |pipelineController|'s signal to follow it.
 <li>Let |cursorIterable| be an async iterable that advances the cursor on each step, waiting for new data if needed.
-<li>Return the result of [=compose transform pipeline=] with |cursorIterable|, |transforms|, and a {{TransformCallbackOptions}} with signal set to |pipelineController|'s signal. On break/error, abort |pipelineController| and detach the cursor.
+<li>Return the result of [=compose transform pipeline=] with |cursorIterable|, |transforms|, and |pipelineController|'s signal. On break/error, abort |pipelineController| and detach the cursor.
 </ol>
 </div>
 
@@ -1454,7 +1517,7 @@ The <dfn method for="Share">pull(...args)</dfn> method creates a new consumer.
 <li>Create a new cursor at the oldest entry still in the shared buffer (or at the end of the buffer if it is empty), so the new consumer first reads all data still buffered before any data pulled from upstream. If the source iterator has not been created yet, create it now (lazy initialization).
 <li>Let |pipelineController| be a new {{AbortController}}. If |options|["{{PullOptions/signal}}"] is present, set |pipelineController|'s signal to follow it.
 <li>Let |cursorIterable| be an async iterable that checks the cursor position, reads from the buffer if available or pulls from the source iterator if not, and trims the buffer when all consumers have advanced.
-<li>Return the result of [=compose transform pipeline=] with |cursorIterable|, |transforms|, and a {{TransformCallbackOptions}} with signal set to |pipelineController|'s signal. On break/error, abort |pipelineController| and detach the cursor.
+<li>Return the result of [=compose transform pipeline=] with |cursorIterable|, |transforms|, and |pipelineController|'s signal. On break/error, abort |pipelineController| and detach the cursor.
 </ol>
 </div>
 
