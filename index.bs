@@ -357,6 +357,7 @@ typedef object Writer;
 <pre class="structural-idl">
 Writer {
   readonly attribute boolean? canWrite;
+  readonly attribute AbortSignal signal;
 
   Promise&lt;undefined> write(WriterChunk chunk, optional WriteOptions options = {});
   Promise&lt;undefined> writev(sequence&lt;WriterChunk> chunks, optional WriteOptions options = {});
@@ -374,6 +375,8 @@ A {{WriterChunk}} is a chunk passed to a {{Writer}} or {{SyncWriter}}: a string,
 
 The {{Writer}} interface is the API for producing data. See [[#writer-section]] for full semantics.
 
+The {{Writer/signal}} attribute is optional: a writer that is not created by this specification may omit it, and every algorithm in this specification that reads it treats a value that is not an {{AbortSignal}} as absent.
+
 Note: {{Writer}} is a [=structural interface=]. Any object implementing this interface can serve as a writer. Implementations should support both `Symbol.asyncDispose` and `Symbol.dispose` (calling {{Writer/fail()}} with no argument), enabling both `await using` and `using` syntax.
 
 The SyncWriter interface {#idl-syncwriter}
@@ -386,6 +389,7 @@ typedef object SyncWriter;
 <pre class="structural-idl">
 SyncWriter {
   readonly attribute boolean? canWrite;
+  readonly attribute AbortSignal signal;
 
   boolean writeSync(WriterChunk chunk);
   boolean writevSync(sequence&lt;WriterChunk> chunks);
@@ -398,7 +402,7 @@ The {{SyncWriter}} interface is a synchronous interface for producing data. {{Wr
 
 Like {{Writer}}, {{SyncWriter}} is a [=structural interface=]. Implementations should support `Symbol.dispose` (calling {{SyncWriter/fail()}} with no argument), enabling `using` syntax.
 
-The <dfn attribute for="SyncWriter">canWrite</dfn>, <dfn method for="SyncWriter">writeSync(chunk)</dfn>, <dfn method for="SyncWriter">writevSync(chunks)</dfn>, <dfn method for="SyncWriter">endSync()</dfn>, and <dfn method for="SyncWriter">fail(reason)</dfn> members have the same meaning as the members of {{Writer}} with the same names, with the adaptations below.
+The <dfn attribute for="SyncWriter">canWrite</dfn>, <dfn attribute for="SyncWriter">signal</dfn>, <dfn method for="SyncWriter">writeSync(chunk)</dfn>, <dfn method for="SyncWriter">writevSync(chunks)</dfn>, <dfn method for="SyncWriter">endSync()</dfn>, and <dfn method for="SyncWriter">fail(reason)</dfn> members have the same meaning as the members of {{Writer}} with the same names, with the adaptations below.
 
 {{SyncWriter}} follows the same [=backpressure policies=] as {{Writer}} with adaptations for synchronous operation. {{SyncWriter}} never uses the pending writes queue; only the slots buffer and its [=byte budget=] are relevant.
 
@@ -607,10 +611,24 @@ A <dfn>push writer</dfn> is the {{Writer}} created by {{Stream/push()}}. The wri
 *   A [=close promise=], initially null.
 *   A list of pending drain promises, used by [=notify drain waiters=] and the [=drainable protocol=]. It is initially empty.
 *   A <dfn for="push writer">pending read</dfn>: a promise for a waiting call to [=reading from a push writer=], or null. It is initially null.
+*   A <dfn for="push writer">signal controller</dfn>: an {{AbortController}} or null, initially null. It is created on the first get of {{Writer/signal}}.
+*   A <dfn for="push writer">stopped</dfn> flag, initially false, and a <dfn for="push writer">stop reason</dfn>, initially `undefined`. They record that the writer stopped accepting data for a reason other than {{Writer/end()}}. See [[#writer-signal]].
 
 The [=push writer/budget=] <dfn for="push writer">has capacity</dfn> when the [=push writer/buffered byte count=] is less than the [=push writer/budget=].
 
 A push writer is <dfn for="push writer">drained</dfn> when both its [=push writer/slots buffer=] and its [=push writer/pending writes queue=] are empty.
+
+<div algorithm>
+To <dfn>stop a push writer</dfn> |writer| with |reason|:
+
+<ol>
+<li>If |writer|'s [=push writer/stopped=] flag is true, return.
+<li>Set |writer|'s [=push writer/stopped=] flag to true and its [=push writer/stop reason=] to |reason|.
+<li>If |writer|'s [=push writer/signal controller=] is not null, [=AbortController/signal abort=] it with |reason|.
+</ol>
+
+Callers run these steps last, after the writer's state, its pending writes, its [=close promise=], and its drain waiters have been updated, so abort algorithms added to {{Writer/signal}} observe the stopped writer.
+</div>
 
 <div algorithm>
 To <dfn>promote pending writes</dfn> for a [=push writer=] |writer|: while |writer|'s [=push writer/pending writes queue=] is not empty and |writer|'s [=push writer/budget=] [=push writer/has capacity=]:
@@ -654,6 +672,7 @@ To <dfn>cancel a push writer</dfn> |writer|, optionally with an error |e|:
 <li>Reject the promise of every pending write in the [=push writer/pending writes queue=] with |e|, and empty the queue.
 <li>If |writer|'s [=close promise=] is not null, reject it with |e|.
 <li>If |consumerThrew| is `true`, [=reject drain waiters=] for |writer| with |e|. Otherwise, [=notify drain waiters=] for |writer| with `false`.
+<li>[=Stop a push writer|Stop=] |writer| with |e|.
 </ol>
 </div>
 
@@ -679,6 +698,37 @@ The <dfn attribute for="Writer">canWrite</dfn> attribute, on getting, returns `n
 {{Writer/canWrite}} reflects capacity in the slots buffer only; it does not account for writes waiting in the pending writes queue. The result is a hint, not a guarantee: the state can change between the check and the write due to the natural TOCTOU window. The only way to know for certain whether a write will be accepted is to attempt it.
 
 Note: Producers should use {{Stream/ondrain()}} to wait for the budget to clear rather than polling {{Writer/canWrite}}.
+
+### `Writer.signal` ### {#writer-signal}
+
+<div algorithm>
+The <dfn attribute for="Writer">signal</dfn> attribute, on getting, runs the following steps:
+
+<ol>
+<li>If the writer's [=push writer/signal controller=] is null:
+    <ol>
+    <li>Set the writer's [=push writer/signal controller=] to a new {{AbortController}}.
+    <li>If the writer's [=push writer/stopped=] flag is true, [=AbortController/signal abort=] the [=push writer/signal controller=] with the writer's [=push writer/stop reason=].
+    </ol>
+<li>Return the writer's [=push writer/signal controller=]'s [=AbortController/signal=].
+</ol>
+</div>
+
+{{Writer/signal}} lets a producer that is not currently writing learn that it should stop. It is aborted when the writer stops accepting data for any reason other than {{Writer/end()}} or {{Writer/endSync()}}: when the consumer stops reading ([=cancel a push writer=]), when {{Writer/fail()}} is called (including by an aborted {{PushStreamOptions/signal}}), or, for a [=broadcast channel=]'s writer, when the broadcast is cancelled. When the writer is errored, the abort reason is its [=push writer/stored error=], which later writes reject with; when a broadcast is cancelled, it is the cancel reason or a {{TypeError}}. A writer that closes normally never aborts its signal.
+
+Every get returns the same {{AbortSignal}}. Because the signal is only created on the first get, a writer whose {{Writer/signal}} is never read does not allocate one. If the writer has already stopped when {{Writer/signal}} is first read, the signal is created already aborted, with the same reason it would have been aborted with.
+
+Note: If {{Writer/fail()}} was called with no argument, the writer's [=push writer/stop reason=] is `undefined`, and the signal's abort reason is therefore an "{{AbortError}}" {{DOMException}}, as for {{AbortController/abort()}} with no argument.
+
+<div class="example">
+```js
+const { writer, readable } = Stream.push();
+startProducing(writer, { signal: writer.signal }); // stops when the consumer does
+for await (const batch of readable) {
+  if (done(batch)) break; // aborts writer.signal
+}
+```
+</div>
 
 ### `Writer.write()` ### {#writer-write}
 
@@ -800,6 +850,7 @@ The <dfn method for="Writer">fail(reason)</dfn> method puts the writer into a te
 <li>Reject the promise of every pending write in the [=push writer/pending writes queue=] with |reason|, and empty the queue.
 <li>If there is a [=push writer/pending read=], reject it with |reason|.
 <li>[=Reject drain waiters=] with |reason|.
+<li>[=Stop a push writer|Stop=] the writer with |reason|.
 </ol>
 
 Batches already in the [=push writer/slots buffer=] are not discarded: the consumer reads them before it observes the error (see [=read from a push writer=]).
@@ -1507,6 +1558,7 @@ The <dfn method for="Broadcast">cancel(reason)</dfn> method cancels the [=broadc
 <li>If the broadcast is already cancelled, return.
 <li>Mark the broadcast as cancelled. If |reason| was given and is not `undefined`, store it as the broadcast's cancel reason. (A |reason| of `undefined` is treated as not given.)
 <li>If the broadcast's {{Writer}} is open or [=closing=], transition it to the closed state: reject all of its pending write promises with the broadcast's cancel reason if there is one, or otherwise with a {{TypeError}}, resolve its [=close promise=] (if any) with the [=push writer/total byte count=], and [=notify drain waiters=] with `false`. From then on the writer behaves as any closed writer: {{Writer/canWrite}} is `null`, {{Writer/write()}} and {{Writer/writev()}} reject with a {{TypeError}}, and {{Writer/writeSync()}} and {{Writer/writevSync()}} return `false`.
+<li>If the previous step transitioned the writer, [=stop a push writer|stop=] it with the broadcast's cancel reason if there is one, or otherwise with a new {{TypeError}} indicating that the broadcast was cancelled. A writer that had already closed or errored is not affected.
 <li>For each consumer: detach it. Its pending pull, or if none is pending its next pull, and every later pull, rejects with the broadcast's cancel reason if there is one, or otherwise returns `{ done: true, value: undefined }`.
 <li>Discard all data in the shared buffer.
 </ol>
