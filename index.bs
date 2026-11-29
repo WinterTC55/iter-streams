@@ -1199,6 +1199,8 @@ If any of the steps after |pipeline| is created throws an error |e|, including a
 </ol>
 </div>
 
+A `false` return from {{SyncWriter/writeSync()}} or {{SyncWriter/writevSync()}} means the writer did not accept the data. Because {{Stream/pipeToSync()}} has no asynchronous fallback, it throws in that case, so it never returns a byte count that includes data the writer refused.
+
 If {{SyncWriter/endSync()}} returns −1, all of the data has been accepted by the writer, but the writer is still open. By default {{Stream/pipeToSync()}} throws without failing the writer, so the caller may still close it by other means, for example with `await writer.end()`. For writers that cannot be closed any other way, setting {{PipeToSyncOptions/failOnIncompleteClose}} to `true` fails the writer with the thrown error instead. {{PipeToSyncOptions/preventFail}} takes precedence: when it is `true`, the writer is never failed.
 
 If {{PipeToSyncOptions/preventClose}} is `false` but the writer has no `endSync` method, {{Stream/pipeToSync()}} does not close the writer and returns normally; closing it is the caller's responsibility.
