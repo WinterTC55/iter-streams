@@ -1183,7 +1183,49 @@ If {{PipeToSyncOptions/preventClose}} is `false` but the writer has no `endSync`
 Consumers {#consumers}
 ======================
 
-Consumer functions are terminal operations that read a stream to completion. All of them except {{Stream/dump()}} collect the stream into memory; {{Stream/dump()}} reads the stream and discards it, retaining nothing beyond the current batch. All consumers accept any input that {{Stream/from()}} can normalize. The optional `limit` parameter bounds the number of bytes a consumer will read; exceeding it throws a {{RangeError}}. For the collecting consumers this protects against unbounded memory growth, and for {{Stream/dump()}} against unbounded work.
+Consumer functions are terminal operations that read a stream to completion. All of them except {{Stream/dump()}} collect the stream into memory; {{Stream/dump()}} reads the stream and discards it, retaining nothing beyond the current batch. All consumers accept any input that {{Stream/from()}} (or, for the sync consumers, {{Stream/fromSync()}}) can normalize. The optional `limit` parameter bounds the number of bytes a consumer will read; exceeding it throws a {{RangeError}}. For the collecting consumers this protects against unbounded memory growth, and for {{Stream/dump()}} against unbounded work.
+
+A consumer that stops reading for any reason other than the source completing, such as an error from the source, an abort via the signal, or exceeding the limit, closes the source's iterator as by AsyncIteratorClose (or IteratorClose for the sync consumers), so the source is released. No consumer reports a partial read as success.
+
+<div algorithm>
+To <dfn>read a source to completion</dfn> given |source|, a |mode| that is "async" or "sync", an options dictionary |options|, and a boolean |retain|, run the following steps. They return a list of {{Uint8Array}} chunks (empty if |retain| is `false`), each with the byte length it had when it was read. In "async" mode the steps return a promise for that list, and every exception they throw is reported by rejecting that promise.
+
+<ol>
+<li>Let |signal| be |options|["{{ConsumeOptions/signal}}"] if present (in "async" mode only); otherwise `undefined`.
+<li>Let |limit| be |options|["{{ConsumeOptions/limit}}"] if present; otherwise `undefined`.
+<li>If |signal| is not `undefined` and is [=AbortSignal/aborted=], throw |signal|'s abort reason. |source| is not normalized.
+<li>Let |normalized| be the result of {{Stream/from()}} with |source| if |mode| is "async", or of {{Stream/fromSync()}} with |source| if |mode| is "sync".
+<li>Let |iterator| be the result of getting an iterator (in "async" mode, an async iterator) from |normalized|.
+<li>Let |chunks| be an empty list and |totalBytes| be 0.
+<li>Repeat:
+    <ol>
+    <li>If |signal| is not `undefined` and is [=AbortSignal/aborted=], close |iterator| and throw |signal|'s abort reason.
+    <li>Let |result| be the result of calling |iterator|.`next()`, awaiting it in "async" mode. If |signal| aborts while awaiting, then, without waiting for the pending `next()` result, call |iterator|'s `return()` method (if present, and without awaiting the promise it returns) and throw |signal|'s abort reason. The pending result is ignored when it settles.
+    <li>If |result| is done, exit this loop.
+    <li>For each |chunk| in |result|'s value:
+        <ol>
+        <li>If |limit| is not `undefined`, add |chunk|'s byte length to |totalBytes|. If |totalBytes| exceeds |limit|, close |iterator| and throw a {{RangeError}}.
+        <li>If |retain| is `true`, append |chunk| and its current byte length to |chunks|.
+        </ol>
+    </ol>
+<li>Return |chunks|.
+</ol>
+
+When |limit| is `undefined`, no byte accounting is performed, and implementations are not required to inspect chunk byte lengths. A |limit| of 0 accepts a source that yields only zero-length chunks.
+</div>
+
+<div algorithm>
+To <dfn>concatenate chunks</dfn> |chunks| (as returned by [=read a source to completion=]):
+
+<ol>
+<li>If any chunk's buffer is detached, or its current byte length differs from the byte length recorded when it was read (for example, because its buffer was resized or transferred after it was yielded), throw a {{TypeError}}.
+<li>If |chunks| is empty, return a new zero-length {{Uint8Array}}.
+<li>If |chunks| has exactly one element, its buffer is not a {{SharedArrayBuffer}}, its `byteOffset` is 0, and its `byteLength` equals its buffer's `byteLength`, return that element.
+<li>Otherwise, return a new {{Uint8Array}} over a new {{ArrayBuffer}} containing the bytes of all of |chunks|, in order.
+</ol>
+
+Note: Step 3 avoids copying when the only chunk is already a view over an entire buffer. Requiring the view to cover the whole buffer ensures that the result's `buffer` does not expose bytes outside the stream, such as the rest of a pooled allocation. When step 3 applies, the result is the same object the source produced, so later mutation by either side is visible to the other.
+</div>
 
 `Stream.bytes()` / `Stream.bytesSync()` {#bytes-method}
 --------------------------------------------------------
@@ -1192,19 +1234,12 @@ Consumer functions are terminal operations that read a stream to completion. All
 The <dfn method for="Stream">bytes(source, options)</dfn> method collects all bytes from |source| into a single {{Uint8Array}}.
 
 <ol>
-<li>Let |normalized| be the result of {{Stream/from()}} with |source|.
-<li>Let |signal| be |options|["{{ConsumeOptions/signal}}"] if present.
-<li>Let |limit| be |options|["{{ConsumeOptions/limit}}"] if present.
-<li>If |signal| is present and [=AbortSignal/aborted=], return [=a promise rejected with=] its abort reason.
-<li>Let |chunks| be an empty list and |totalBytes| be 0.
-<li>Asynchronously iterate |normalized|. Before each iteration step, if |signal| is present and [=AbortSignal/aborted=], stop iteration and reject with |signal|'s abort reason. For each batch yielded, for each chunk, add its byte length to |totalBytes|. If |limit| is present and |totalBytes| exceeds |limit|, throw a {{RangeError}}. Append the chunk to |chunks|.
-<li>If |chunks| is empty, return a zero-length {{Uint8Array}}.
-<li>If |chunks| has exactly one element whose buffer is not shared, return that element.
-<li>Otherwise, concatenate all chunks into a new {{Uint8Array}} and return it.
+<li>Let |chunks| be the result of awaiting [=read a source to completion=] given |source|, "async", |options|, and `true`.
+<li>Return the result of [=concatenate chunks|concatenating=] |chunks|.
 </ol>
 </div>
 
-The <dfn method for="Stream">bytesSync(source, options)</dfn> method performs the same algorithm synchronously using {{Stream/fromSync()}} for normalization.
+The <dfn method for="Stream">bytesSync(source, options)</dfn> method performs the same steps using [=read a source to completion=] in "sync" mode.
 
 `Stream.text()` / `Stream.textSync()` {#text-method}
 -----------------------------------------------------
@@ -1213,10 +1248,10 @@ The <dfn method for="Stream">bytesSync(source, options)</dfn> method performs th
 The <dfn method for="Stream">text(source, options)</dfn> method collects all bytes and decodes them as text.
 
 <ol>
-<li>Let |encoding| be |options|["{{TextConsumeOptions/encoding}}"] (default `"utf-8"`).
-<li>If |encoding| is not a supported encoding, throw a {{RangeError}}. Conforming implementations must support at least `"utf-8"`.
-<li>Let |bytes| be the result of {{Stream/bytes()}} with |source| and a {{ConsumeOptions}} containing |options|["{{ConsumeOptions/signal}}"] and |options|["{{ConsumeOptions/limit}}"].
-<li>Let |decoder| be a new {{TextDecoder}} with |encoding| and `fatal` set to `true`.
+<li>Let |label| be |options|["{{TextConsumeOptions/encoding}}"].
+<li>Let |encoding| be the result of [=getting an encoding=] from |label|. If |encoding| is failure or <a spec=encoding>replacement</a>, or is not an encoding the implementation supports for this method, throw a {{RangeError}}. Conforming implementations must support at least UTF-8.
+<li>Let |bytes| be the result of {{Stream/bytes()}} with |source| and a {{ConsumeOptions}} containing |options|["{{ConsumeOptions/signal}}"] and |options|["{{ConsumeOptions/limit}}"], if present.
+<li>Let |decoder| be a new {{TextDecoder}} with |encoding| and `fatal` set to `true`. Its `ignoreBOM` option is `false`, so a leading byte order mark for |encoding| is removed from the result.
 <li>Return the result of calling |decoder|.`decode`(|bytes|).
 </ol>
 </div>
@@ -1225,7 +1260,7 @@ Note: The `fatal: true` default means invalid byte sequences throw a {{TypeError
 
 Note: The encoding is validated before the source is read, so an unsupported encoding fails without consuming any data, even when the source never ends.
 
-The <dfn method for="Stream">textSync(source, options)</dfn> method performs the same algorithm synchronously.
+The <dfn method for="Stream">textSync(source, options)</dfn> method performs the same steps, except that it uses {{Stream/bytesSync()}} with a {{ConsumeSyncOptions}} containing |options|["{{ConsumeSyncOptions/limit}}"], if present.
 
 `Stream.arrayBuffer()` / `Stream.arrayBufferSync()` {#arraybuffer-method}
 --------------------------------------------------------------------------
@@ -1240,7 +1275,7 @@ The <dfn method for="Stream">arrayBuffer(source, options)</dfn> method collects 
 </ol>
 </div>
 
-The <dfn method for="Stream">arrayBufferSync(source, options)</dfn> method performs the same algorithm synchronously.
+The <dfn method for="Stream">arrayBufferSync(source, options)</dfn> method performs the same steps using {{Stream/bytesSync()}}.
 
 `Stream.array()` / `Stream.arraySync()` {#array-method}
 --------------------------------------------------------
@@ -1249,17 +1284,14 @@ The <dfn method for="Stream">arrayBufferSync(source, options)</dfn> method perfo
 The <dfn method for="Stream">array(source, options)</dfn> method collects all chunks preserving chunk boundaries.
 
 <ol>
-<li>Let |normalized| be the result of {{Stream/from()}} with |source|.
-<li>Let |signal| be |options|["{{ConsumeOptions/signal}}"] if present.
-<li>Let |limit| be |options|["{{ConsumeOptions/limit}}"] if present.
-<li>If |signal| is present and [=AbortSignal/aborted=], return [=a promise rejected with=] its abort reason.
-<li>Let |result| be an empty list and |totalBytes| be 0.
-<li>Asynchronously iterate |normalized|. Before each iteration step, if |signal| is present and [=AbortSignal/aborted=], stop iteration and reject with |signal|'s abort reason. For each batch, for each chunk, add its byte length to |totalBytes|. If |limit| is present and |totalBytes| exceeds |limit|, throw a {{RangeError}}. Append the chunk to |result|.
-<li>Return |result| as a JavaScript Array.
+<li>Let |chunks| be the result of awaiting [=read a source to completion=] given |source|, "async", |options|, and `true`.
+<li>Return a new JavaScript Array containing the chunks in |chunks|, in order.
 </ol>
+
+The returned chunks are the objects the source produced; they are not copied.
 </div>
 
-The <dfn method for="Stream">arraySync(source, options)</dfn> method performs the same algorithm synchronously.
+The <dfn method for="Stream">arraySync(source, options)</dfn> method performs the same steps using [=read a source to completion=] in "sync" mode.
 
 `Stream.dump()` / `Stream.dumpSync()` {#dump-method}
 --------------------------------------------------------
@@ -1268,12 +1300,7 @@ The <dfn method for="Stream">arraySync(source, options)</dfn> method performs th
 The <dfn method for="Stream">dump(source, options)</dfn> method reads |source| to completion and discards everything it reads.
 
 <ol>
-<li>Let |normalized| be the result of {{Stream/from()}} with |source|.
-<li>Let |signal| be |options|["{{ConsumeOptions/signal}}"] if present.
-<li>Let |limit| be |options|["{{ConsumeOptions/limit}}"] if present.
-<li>If |signal| is present and [=AbortSignal/aborted=], return [=a promise rejected with=] its abort reason.
-<li>Let |totalBytes| be 0.
-<li>Asynchronously iterate |normalized|. Before each iteration step, if |signal| is present and [=AbortSignal/aborted=], stop iteration and reject with |signal|'s abort reason. If |limit| is present, then for each batch yielded, for each chunk, add its byte length to |totalBytes|, and if |totalBytes| exceeds |limit|, throw a {{RangeError}}. Discard each batch without retaining it.
+<li>Await [=read a source to completion=] given |source|, "async", |options|, and `false`.
 <li>Return undefined.
 </ol>
 </div>
@@ -1282,11 +1309,7 @@ Note: Unlike the other consumers, {{Stream/dump()}} retains no data. Its peak me
 
 Note: Reading a source to completion is what releases its [=backpressure policy=] budget, and for some sources also releases resources held on the producer's behalf. A source whose payload is unwanted therefore still needs to be read rather than abandoned, which is the case {{Stream/dump()}} exists to serve. Where the source should instead be cancelled without being read, callers should terminate iteration early or cancel the source directly.
 
-Note: When |limit| is absent, no byte accounting is performed. Implementations are not required to inspect chunk byte lengths in that case.
-
-Terminating for any reason other than normal completion, such as an error from the source, an abort via |signal|, or exceeding |limit|, is an abrupt completion, so the iterator's `return()` method is invoked and the source is released. {{Stream/dump()}} never reports a partial read as success.
-
-The <dfn method for="Stream">dumpSync(source, options)</dfn> method performs the same algorithm synchronously using {{Stream/fromSync()}} for normalization, and returns undefined.
+The <dfn method for="Stream">dumpSync(source, options)</dfn> method performs the same steps using [=read a source to completion=] in "sync" mode, and returns undefined.
 
 
 Utilities {#utilities}
@@ -1296,42 +1319,64 @@ Utilities {#utilities}
 --------------------------------------------------
 
 <div algorithm>
-The <dfn method for="Stream">tap(callback)</dfn> method creates a stateless transform that observes chunks without modifying them. The |callback| is called with each batch (or `null` for the [=flush signal=]) and the {{TransformCallbackOptions}} (including the pipeline's signal). Its return value is ignored; the original batch is yielded unchanged. If the callback throws (or returns a rejected promise, for async callbacks), the error propagates to the consumer and the pipeline is torn down. The tap does not swallow errors. Returns a transform function suitable for use in {{Stream/pull()}} or {{Stream/push()}}.
+The <dfn method for="Stream">tap(callback)</dfn> method creates a stateless transform that observes chunks without modifying them.
+
+<ol>
+<li>If |callback| is not callable, throw a {{TypeError}}.
+<li>Return a new stateless transform function that, when called with |chunks| (a batch, or `null` for the [=flush signal=]) and |options| (a {{TransformCallbackOptions}}), performs the following steps:
+    <ol>
+    <li>Let |result| be the result of calling |callback| with |chunks| and |options|, with `undefined` as the `this` value.
+    <li>Await |result| (if it is not a promise, this completes immediately). Its fulfillment value is ignored.
+    <li>Return |chunks| unchanged.
+    </ol>
+</ol>
+
+If the callback throws or returns a rejected promise, the error propagates to the consumer and the pipeline is torn down. The tap does not swallow errors. The returned function is suitable for use in {{Stream/pull()}}, {{Stream/push()}}, {{Broadcast/push()}}, and {{Share/pull()}}.
 </div>
 
+<div algorithm>
 The <dfn method for="Stream">tapSync(callback)</dfn> method creates a synchronous tap transform.
+
+<ol>
+<li>If |callback| is not callable, throw a {{TypeError}}.
+<li>Return a new stateless sync transform function that, when called with |chunks| (a batch, or `null`), calls |callback| with |chunks| and `undefined` as the `this` value, and returns |chunks| unchanged. The callback's return value is ignored and is not awaited, even if it is a promise.
+</ol>
+
+If the callback throws, the error propagates to the consumer.
+</div>
 
 Note: `tap` does not prevent the callback from mutating chunks in-place. The guarantee is only that the callback's *return value* is ignored.
 
 `Stream.merge()` {#merge-method}
 --------------------------------
 
-<div algorithm>
+<div algorithm="merge(...args)">
 The <dfn method for="Stream">merge(...args)</dfn> method interleaves multiple async sources into a single async iterable, yielding batches in the order they become available across all sources. All data from all sources is preserved; no batches are discarded.
 
 <ol>
-<li>Let |options| be an empty {{MergeOptions}}.
-<li>If the final element of |args| is a plain object that does not have `Symbol.asyncIterator` or `Symbol.iterator`, treat it as the options dictionary: set |options| to that element and remove it from |args|.
-<li>Let |sources| be |args|. For each element in |sources|, normalize it via {{Stream/from()}}.
-<li>Let |signal| be |options|["{{MergeOptions/signal}}"] if present.
-<li>Create an active iterator for each source by calling `Symbol.asyncIterator` on it.
-<li>Let |ready| be an empty queue of settled batches.
-<li>Return a new `AsyncIterable<Uint8Array[]>` that, on each iteration step:
+<li>Let |rawOptions| be `undefined`.
+<li>If |args| is not empty and its final element is an Object that {{Stream/from()}} would not accept as a source (it is not an {{ArrayBuffer}}, an {{ArrayBufferView}}, or a promise, and it has none of the `Symbol.for('Stream.toAsyncStreamable')`, `Symbol.for('Stream.toStreamable')`, `Symbol.asyncIterator`, and `Symbol.iterator` methods), remove it from |args| and set |rawOptions| to it.
+<li>Let |options| be the result of [=converted to an IDL value|converting=] |rawOptions| to a {{MergeOptions}}.
+<li>Let |signal| be |options|["{{MergeOptions/signal}}"] if present; otherwise `undefined`.
+<li>Let |sources| be the result of calling {{Stream/from()}} with each element of |args|, in order.
+<li>Let |ready| be an empty queue. Each entry is either a batch together with the source it came from, or an error.
+<li>Return a new `AsyncIterable<Uint8Array[]>` whose iterator behaves as follows on each `next()` call:
     <ol>
-    <li>For each active iterator that does not already have a pending `.next()` promise, call `.next()` once and store the resulting promise. This ensures at most one outstanding pull per source at any time.
-    <li>If |ready| is not empty, dequeue the next batch from |ready| and yield it.
-    <li>Otherwise, wait for any one of the pending promises to settle.
-    <li>For each promise that settled with a non-done result, enqueue its value into |ready|.
-    <li>For each promise that settled with a done result, remove that iterator from the active set.
-    <li>If |ready| is not empty, dequeue the next batch from |ready| and yield it.
-    <li>When the active set is empty and |ready| is empty, the merged iterable completes.
-    <li>On cancellation (via |signal| or consumer break), call `.return()` on all active iterators and discard |ready|.
+    <li>If |signal| is not `undefined` and is [=AbortSignal/aborted=], [=merge/close the merge=] and reject with |signal|'s abort reason. This also applies to every later call.
+    <li>If this is the first `next()` call, get an async iterator from each element of |sources|. These are the active iterators. No iterator is obtained from any source before this point.
+    <li>For each active iterator that has no pending `next()` promise and none of whose batches are in |ready|, call its `next()` method once and store the resulting promise.
+    <li>If |ready| is not empty, go to the last step.
+    <li>If there are no active iterators, return `{ done: true, value: undefined }`.
+    <li>Wait for any one of the pending `next()` promises to settle, or for |signal| to abort. If |signal| aborts, [=merge/close the merge=] and reject with |signal|'s abort reason. Otherwise, for each pending promise that has settled: if it fulfilled with a result that is not done, enqueue its value and source into |ready|; if it fulfilled with a done result, remove that iterator from the active iterators; if it rejected with |e|, remove that iterator from the active iterators and enqueue |e| into |ready|. If |ready| is empty, repeat this step after calling `next()` on any active iterator that has no pending promise.
+    <li>Dequeue the first entry from |ready|. If it is an error |e|, [=merge/close the merge=] and reject with |e|. Otherwise, return an iterator result whose value is its batch and whose done is `false`.
     </ol>
+<li>To <dfn for="merge" lt="close the merge|closes the merge">close the merge</dfn>: call `return()` on each active iterator (including those with a pending `next()`), discard |ready|, and remove all active iterators. Implementations may report errors thrown or rejected by those `return()` calls by combining them with the error being reported into a `SuppressedError`; otherwise they are ignored.
+<li>Calling `return()` on the merged iterator [=merge/closes the merge=] and returns `{ done: true, value: undefined }`.
 </ol>
 
-Because multiple sources produce data independently but the consumer pulls through a single iterable, some internal queueing is unavoidable. When multiple sources settle between consumer pulls, their batches accumulate in |ready| and are drained in settlement order on subsequent pulls. However, each source has at most one pending `.next()` call at any time; the implementation does not proactively pull ahead from sources beyond what is needed to detect availability. A source's next `.next()` is only called after its previous result has been enqueued into |ready|.
+A source's next `next()` call is only made after the batch from its previous result has been dequeued from |ready| and returned to the consumer. Each source therefore has at most one pending `next()` call and at most one batch in |ready| at any time, so |ready| never holds more batches than there are sources. When multiple sources settle between consumer pulls, their batches are delivered in settlement order on subsequent pulls.
 
-Note: This is *not* `Promise.race` semantics where "losing" values are discarded. Every batch from every source is yielded exactly once through the |ready| queue.
+Note: This is *not* `Promise.race` semantics where "losing" values are discarded. Every batch from every source is yielded exactly once through the |ready| queue. An error from one source is delivered in its settlement order, after the batches that settled before it, and closes the other sources.
 </div>
 
 `Stream.ondrain()` {#ondrain-method}
