@@ -575,7 +575,7 @@ When called, it performs the following steps:
 <li>Let |readable| be the result of [=compose transform pipeline=] with |bufferIterable|, |transforms|, and |pipelineController|'s signal.
 <li>When the consumer stops iterating |readable| before it completes:
     <ol>
-    <li>If it stopped by calling the iterator's `return()` method, [=AbortController/signal abort=] |pipelineController| and [=cancel a push writer|cancel=] |writer| with no error.
+    <li>If it stopped by calling the iterator's `return()` method, [=AbortController/signal abort=] |pipelineController| and [=cancel a push writer|cancel=] |writer| with no error. This happens when `return()` is called, even if a `next()` call is still pending; that pending call resolves with `{ done: true, value: undefined }`.
     <li>If it stopped because iterating |readable| threw an error |e| (for example, a transform threw), [=AbortController/signal abort=] |pipelineController| with |e| and [=cancel a push writer|cancel=] |writer| with |e|.
     </ol>
 <li>If |signal| is not `undefined`:
@@ -904,6 +904,8 @@ The <dfn method for="Stream">from(input)</dfn> method creates an `AsyncIterable<
 </ol>
 
 When the consumer stops iterating the returned async iterable early, or normalizing a yielded value throws, the iterator obtained from |input| is closed as by AsyncIteratorClose (or IteratorClose), and any error from normalization is propagated to the consumer.
+
+The async iterator returned by {{Stream/from()}} handles `next()`, `return()`, and `throw()` calls in order. A call made while an earlier call is still pending, for example while a nested promise is being awaited, waits until that call has settled. A call made when no earlier call is pending runs at once; unlike an async generator, the iterator does not stay busy until a later microtask after producing a result synchronously.
 </div>
 
 Note: For a synchronous iterable |input|, {{Stream/from()}} rejects nested async iterables and objects that have the `toAsyncStreamable` protocol, even when they also have a synchronous interface, whereas {{Stream/fromSync()}} ignores the `toAsyncStreamable` protocol and uses the synchronous interface. A synchronous iterable that yields async values is almost always a mistake (for example, an array of async generators), and reporting it is more useful than silently consuming it as an async source. Code that wants to combine async sources should use {{Stream/merge()}} or an async generator.
@@ -962,6 +964,8 @@ The <dfn method for="Stream">pull(source, ...args)</dfn> method creates a [=pull
 
 The signal passed to transforms (|pipelineController|'s signal) aborts when |signal| aborts, when the consumer calls `return()`, and when the pipeline fails. It is not aborted when the pipeline completes normally. On `return()`, it is aborted before the transforms' iterators are closed, so a transform can observe the abort while it cleans up.
 
+Note: An async generator that is suspended at an `await` does not run its `finally` blocks when `return()` is called; the `return()` is queued until the generator next resumes. A stateful transform written as an async generator that waits for upstream data that may never arrive, for example from an event source, can therefore stay suspended, holding its resources, after the consumer has stopped. Such a transform should race its waits against `options.signal`, which is aborted as soon as the consumer calls `return()`, rather than relying on `return()` alone. The same applies to async generators used as sources.
+
 `Stream.pullSync()` {#pullsync-method}
 --------------------------------------
 
@@ -998,7 +1002,9 @@ The `"transform"` property of a stateful transform is read once, when the argume
 
 Stateless transform return values are flexible. A stateless transform may return: `null` (no output), `Uint8Array[]` (a batch), a single {{Uint8Array}}, a {{USVString}} (UTF-8 encoded), an iterable or async iterable (flattened), or a promise (awaited, async only). A stateful transform's `"transform"` function must return an async iterable or an iterable (in a sync pipeline, an iterable); its return value is not awaited, and any other value causes a {{TypeError}} when the pipeline is first pulled. Each value that iterable yields is [=normalize transform output|normalized=] in the same way as a stateless transform's return value, and values that normalize to `null` are skipped.
 
-Each transform receives its own {{TransformCallbackOptions}} object, created when the pipeline is composed. All of the objects created for one pipeline have the same signal.
+Each transform receives its own {{TransformCallbackOptions}} object, created when the pipeline is composed, and the same object is passed on every call to that transform. All of the objects created for one pipeline have the same signal.
+
+Note: Most transforms never read `options.signal`. An implementation may therefore create the pipeline controller and its signal lazily, by making `signal` an accessor property that creates the signal the first time it is read. Reading it must give the same signal every time, and if the pipeline was aborted before the first read, that signal must already be aborted with the pipeline's abort reason. The difference is observable only through the property descriptor.
 
 <div algorithm>
 To <dfn>compose transform pipeline</dfn> given a source async iterable |source|, a list of transforms |transforms|, and an {{AbortSignal}} |signal|, return a new async iterable |composed|. When the first `next()` call is made on |composed|'s iterator, run the following steps to produce the composed iterable, and then forward that `next()` call and all later `next()` and `return()` calls to an iterator obtained from it. No transform function is called before that first `next()` call.
@@ -1155,6 +1161,8 @@ To <dfn>write a batch to a writer</dfn> |writer| given a batch |batch| and a sig
 </ol>
 
 Writes are made one at a time: a write is not started until the previous one has completed. This is the [=try-fallback pattern=] applied to each write.
+
+An implementation may pass the same {{WriteOptions}} object to every call it makes to |writer| during one {{Stream/pipeTo()}} operation, including the call to {{Writer/end()}}. A writer that modifies that object sees its changes in later calls.
 </div>
 
 `Stream.pipeToSync()` {#pipetosync-method}
